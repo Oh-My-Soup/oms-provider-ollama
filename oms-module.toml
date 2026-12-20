@@ -1,0 +1,41 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/provider-ollama"
+publisher_id = "pub-oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Ollama native /api/chat NDJSON provider (Slot 1, brokered HTTP, streaming thinking/tool-call parser, Go-safe schema sanitizer)"
+
+[[interfaces]]
+slot = "provider"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "streaming_ndjson",
+    "parallel_tool_calls",
+    "thinking_stream",
+    "inline_think_tag_splitter",
+    "schema_sanitization",
+    "positional_tool_correlation",
+    "brokered_optional_bearer",
+]
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "http://127.0.0.1:11434"
+protocol = "http"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://ollama.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "ollama-api-key"
+destination_origin = "https://ollama.com"
+operation = "http_bearer_auth"
