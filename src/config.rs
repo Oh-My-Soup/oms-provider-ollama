@@ -321,11 +321,9 @@ impl OllamaChatConfig {
 
     /// Validate structural and security invariants (RFC-0001 R19, B5).
     pub fn validate(&self) -> Result<(), OllamaError> {
+        // The URL is not shown, because it can contain a password or a key.
         let parsed = Url::parse(self.endpoint_url.trim()).map_err(|error| {
-            OllamaError::InvalidConfig(format!(
-                "invalid Ollama endpoint_url `{}`: {error}",
-                self.endpoint_url
-            ))
+            OllamaError::InvalidConfig(format!("invalid Ollama endpoint_url: {error}"))
         })?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(OllamaError::InvalidConfig(format!(

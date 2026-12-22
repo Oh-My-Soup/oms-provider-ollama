@@ -466,3 +466,15 @@ async fn a_null_error_is_not_an_error() {
     let result = run_records(&[record]).await;
     assert_eq!(result.unwrap().assistant_content, [text("Hello")]);
 }
+
+#[test]
+fn an_endpoint_error_does_not_show_the_endpoint() {
+    let config = OllamaChatConfig::new(
+        Some("https://user:hunter/2@example.com"),
+        "qwen3:32b",
+        ProviderAccountAffinity::new("account").unwrap(),
+    );
+    let message = config.validate().unwrap_err().to_string();
+    assert!(message.contains("invalid Ollama endpoint_url"), "{message}");
+    assert!(!message.contains("hunter"), "{message}");
+}
