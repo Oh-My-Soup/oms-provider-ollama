@@ -10,13 +10,11 @@
 //! - `options`: `num_ctx`, `temperature`, `num_predict`, `top_p`, `top_k`
 //! - `stream`: `true` (default).
 
-use std::collections::BTreeMap;
-
 use oms_contracts::{
-    BlobRef, ContentBlock, ContentDigest, ExecutionOwner, InjectionReceipt, MessageRole,
-    PromptRegion, ProviderRequestPlan, ReplayCompatibilityKey, ToolDescriptor, ToolOutcome,
-    ToolResultBlock,
+    ContentBlock, ContentDigest, ExecutionOwner, MessageRole, PromptRegion, ProviderRequestPlan,
+    ReplayCompatibilityKey, ToolDescriptor, ToolOutcome, ToolResultBlock,
 };
+pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -25,33 +23,6 @@ use crate::{
     parse::strip_leading_think_tags,
     schema::sanitize_schema_for_ollama,
 };
-
-/// Optional resolver for frozen [`InjectionReceipt`] payloads stored outside `messages`.
-pub trait ContributionResolver: Send + Sync {
-    fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String>;
-}
-
-/// Simple in-memory [`ContributionResolver`] keyed by [`BlobRef`].
-#[derive(Debug, Default, Clone)]
-pub struct InMemoryContributionResolver {
-    blobs: BTreeMap<BlobRef, String>,
-}
-
-impl InMemoryContributionResolver {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn insert(&mut self, blob_ref: BlobRef, rendered_text: impl Into<String>) {
-        self.blobs.insert(blob_ref, rendered_text.into());
-    }
-}
-
-impl ContributionResolver for InMemoryContributionResolver {
-    fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-        self.blobs.get(&receipt.rendered_content_ref).cloned()
-    }
-}
 
 /// Options controlling Ollama `/api/chat` request encoding.
 #[derive(Default)]

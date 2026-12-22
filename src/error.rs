@@ -3,6 +3,7 @@
 use std::fmt;
 
 use oms_contracts::{ContractError, LogicalCallId};
+use oms_provider_support::LogicalCallIdsExhausted;
 use oms_sdk::SdkError;
 use thiserror::Error;
 
@@ -86,6 +87,12 @@ impl OllamaError {
     /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
     pub const fn is_malformed_native_correlation(&self) -> bool {
         matches!(self, Self::MalformedNativeCorrelation { .. })
+    }
+}
+
+impl From<LogicalCallIdsExhausted> for OllamaError {
+    fn from(error: LogicalCallIdsExhausted) -> Self {
+        Self::IdOverflow(error.to_string())
     }
 }
 

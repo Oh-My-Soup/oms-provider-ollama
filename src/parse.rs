@@ -22,6 +22,8 @@ use oms_contracts::{
     ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
     ToolCallSpec, TurnId,
 };
+pub use oms_provider_support::{ThinkSplitChunk, ThinkTagStreamSplitter, strip_leading_think_tags};
+use oms_provider_support::{scrub_error_label, scrub_error_message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -31,12 +33,7 @@ use crate::{
         DEFAULT_MAX_NDJSON_LINE_BYTES, LogicalCallIdAllocator, PROVIDER_MODULE_ID, ThinkingCallback,
     },
     error::{MalformedCorrelationKind, OllamaError},
-    scrub::{scrub_error_label, scrub_error_message},
 };
-
-const THINK_OPEN_TAG: &str = "<think>";
-const THINK_CLOSE_TAG: &str = "</think>";
-const MAX_LEADING_WS_HOLDBACK: usize = 16;
 
 // ============================================================================
 // Bounded-Line UTF-8-Safe Incremental NDJSON Framer
@@ -121,175 +118,6 @@ fn decode_trimmed_line(mut raw: Vec<u8>) -> Result<Option<String>, OllamaError> 
     } else {
         Ok(Some(line))
     }
-}
-
-// ============================================================================
-// Streaming `<think>...</think>` Fallback Splitter
-// ============================================================================
-
-/// Output of one [`ThinkTagStreamSplitter`] step.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ThinkSplitChunk {
-    pub thinking_delta: String,
-    pub text_delta: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SplitterState {
-    DetectStart,
-    InThink,
-    SkipPostThinkNewlines,
-    Visible,
-}
-
-/// Bounded-holdback streaming state machine separating inline `<think>...</think>`
-/// reasoning markup from visible assistant prose across arbitrary chunk boundaries.
-#[derive(Debug, Clone)]
-pub struct ThinkTagStreamSplitter {
-    state: SplitterState,
-    buf: String,
-}
-
-impl Default for ThinkTagStreamSplitter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ThinkTagStreamSplitter {
-    pub fn new() -> Self {
-        Self {
-            state: SplitterState::DetectStart,
-            buf: String::new(),
-        }
-    }
-
-    pub fn push(&mut self, chunk: &str) -> ThinkSplitChunk {
-        let mut out = ThinkSplitChunk::default();
-        if chunk.is_empty() {
-            return out;
-        }
-        let mut pending = chunk;
-        while !pending.is_empty() {
-            match self.state {
-                SplitterState::DetectStart => {
-                    self.buf.push_str(pending);
-                    pending = "";
-                    let trimmed = self.buf.trim_start_matches([' ', '\t', '\r', '\n']);
-                    let ws_len = self.buf.len() - trimmed.len();
-                    if trimmed.is_empty() {
-                        if ws_len > MAX_LEADING_WS_HOLDBACK {
-                            out.text_delta.push_str(&self.buf);
-                            self.buf.clear();
-                            self.state = SplitterState::Visible;
-                        }
-                        break;
-                    }
-                    if let Some(after_open) = trimmed.strip_prefix(THINK_OPEN_TAG) {
-                        let remainder = after_open.to_owned();
-                        self.buf.clear();
-                        self.state = SplitterState::InThink;
-                        if !remainder.is_empty() {
-                            self.process_in_think(&remainder, &mut out);
-                        }
-                        break;
-                    }
-                    if THINK_OPEN_TAG.starts_with(trimmed) {
-                        if ws_len > MAX_LEADING_WS_HOLDBACK {
-                            out.text_delta.push_str(self.buf.drain(..ws_len).as_str());
-                        }
-                        break;
-                    }
-                    out.text_delta.push_str(&self.buf);
-                    self.buf.clear();
-                    self.state = SplitterState::Visible;
-                }
-                SplitterState::InThink => {
-                    let slice = pending;
-                    pending = "";
-                    self.process_in_think(slice, &mut out);
-                }
-                SplitterState::SkipPostThinkNewlines => {
-                    let stripped = pending.trim_start_matches(['\r', '\n']);
-                    if stripped.is_empty() {
-                        pending = "";
-                    } else {
-                        self.state = SplitterState::Visible;
-                        pending = stripped;
-                    }
-                }
-                SplitterState::Visible => {
-                    out.text_delta.push_str(pending);
-                    pending = "";
-                }
-            }
-        }
-        out
-    }
-
-    fn process_in_think(&mut self, incoming: &str, out: &mut ThinkSplitChunk) {
-        self.buf.push_str(incoming);
-        if let Some((thinking, after_close)) = self.buf.split_once(THINK_CLOSE_TAG) {
-            out.thinking_delta.push_str(thinking);
-            self.state = SplitterState::SkipPostThinkNewlines;
-            let stripped = after_close.trim_start_matches(['\r', '\n']);
-            if !stripped.is_empty() {
-                self.state = SplitterState::Visible;
-                out.text_delta.push_str(stripped);
-            }
-            self.buf.clear();
-            return;
-        }
-        let holdback = longest_close_tag_prefix_suffix(&self.buf);
-        let emit_end = self.buf.len() - holdback;
-        if emit_end > 0 {
-            out.thinking_delta
-                .push_str(self.buf.drain(..emit_end).as_str());
-        }
-    }
-
-    pub fn finish(&mut self) -> ThinkSplitChunk {
-        let mut out = ThinkSplitChunk::default();
-        match self.state {
-            SplitterState::DetectStart => {
-                if !self.buf.is_empty() {
-                    out.text_delta.push_str(&self.buf);
-                    self.buf.clear();
-                }
-            }
-            SplitterState::InThink => {
-                if !self.buf.is_empty() {
-                    out.thinking_delta.push_str(&self.buf);
-                    self.buf.clear();
-                }
-            }
-            SplitterState::SkipPostThinkNewlines | SplitterState::Visible => {}
-        }
-        self.state = SplitterState::Visible;
-        out
-    }
-}
-
-fn longest_close_tag_prefix_suffix(text: &str) -> usize {
-    let close_bytes = THINK_CLOSE_TAG.as_bytes();
-    let max_len = text.len().min(close_bytes.len() - 1);
-    for len in (1..=max_len).rev() {
-        let split_at = text.len() - len;
-        if text.is_char_boundary(split_at)
-            && text.as_bytes().get(split_at..) == close_bytes.get(..len)
-        {
-            return len;
-        }
-    }
-    0
-}
-
-/// Strip a leading `<think>...</think>` block when `strip_thinking_history` is enabled.
-pub fn strip_leading_think_tags(text: &str) -> String {
-    let mut splitter = ThinkTagStreamSplitter::new();
-    let mut visible = splitter.push(text).text_delta;
-    visible.push_str(&splitter.finish().text_delta);
-    visible
 }
 
 // ============================================================================

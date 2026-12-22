@@ -1,19 +1,15 @@
-//! Configuration, URL normalization, reasoning effort mapping (`map_ollama_think`),
-//! epoch fencing, clock abstraction, and checked `LogicalCallId` allocator for
+//! Configuration, URL normalization and reasoning effort mapping (`map_ollama_think`) for
 //! `oms-provider-ollama` (RFC-0001 v5 §4.3, §4.4 Slot 1, R19, B5).
 
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::collections::BTreeMap;
 
 use oms_contracts::{
-    CapabilityEpoch, LeaseEpoch, LogicalCallId, PolicyEpoch, ProviderAccountAffinity,
-    RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+};
+pub use oms_provider_support::{LogicalCallIdAllocator, ThinkingCallback};
+pub use oms_sdk::{
+    AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
+    SystemClock,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use url::Url;
@@ -46,9 +42,6 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
 /// Default hard cap on a single NDJSON line length (4 MiB) preventing OOM on malformed streams.
 pub const DEFAULT_MAX_NDJSON_LINE_BYTES: usize = 4 * 1024 * 1024;
-
-/// Optional callback invoked with live thinking deltas (`message.thinking` or inline `<think>`).
-pub type ThinkingCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Normalize an Ollama base URL and append `/api/chat`:
 /// - Defaults to `http://127.0.0.1:11434` when `None` or blank (pass `Some("https://ollama.com")`
@@ -371,177 +364,5 @@ impl OllamaChatConfig {
             model_compat_class: self.compat_class.clone(),
             encoding_rev: self.encoding_rev.clone(),
         }
-    }
-}
-
-/// Snapshot of runtime fencing epochs stamped onto every [`oms_contracts::HttpBrokerRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EpochSnapshot {
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
-
-impl Default for EpochSnapshot {
-    fn default() -> Self {
-        Self {
-            lease_epoch: LeaseEpoch::initial(),
-            policy_epoch: PolicyEpoch::initial(),
-            capability_epoch: CapabilityEpoch::initial(),
-        }
-    }
-}
-
-/// Live source of runtime fencing epochs forwarded to [`oms_sdk::HttpCredentialBroker`].
-pub trait EpochProvider: Send + Sync {
-    fn current_epochs(&self) -> EpochSnapshot;
-}
-
-/// Fixed epoch provider returning a constant [`EpochSnapshot`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StaticEpochProvider {
-    snapshot: EpochSnapshot,
-}
-
-impl StaticEpochProvider {
-    pub const fn new(snapshot: EpochSnapshot) -> Self {
-        Self { snapshot }
-    }
-}
-
-impl EpochProvider for StaticEpochProvider {
-    fn current_epochs(&self) -> EpochSnapshot {
-        self.snapshot
-    }
-}
-
-/// Thread-safe mutable epoch provider for live runtime integration.
-#[derive(Debug)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "field names mirror `EpochSnapshot` and appear in `Debug` output"
-)]
-pub struct AtomicEpochProvider {
-    lease_epoch: AtomicU64,
-    policy_epoch: AtomicU64,
-    capability_epoch: AtomicU64,
-}
-
-impl AtomicEpochProvider {
-    pub const fn new(initial: EpochSnapshot) -> Self {
-        Self {
-            lease_epoch: AtomicU64::new(initial.lease_epoch.as_u64()),
-            policy_epoch: AtomicU64::new(initial.policy_epoch.as_u64()),
-            capability_epoch: AtomicU64::new(initial.capability_epoch.as_u64()),
-        }
-    }
-
-    pub fn set(&self, snapshot: EpochSnapshot) {
-        self.lease_epoch
-            .store(snapshot.lease_epoch.as_u64(), Ordering::Release);
-        self.policy_epoch
-            .store(snapshot.policy_epoch.as_u64(), Ordering::Release);
-        self.capability_epoch
-            .store(snapshot.capability_epoch.as_u64(), Ordering::Release);
-    }
-}
-
-impl Default for AtomicEpochProvider {
-    fn default() -> Self {
-        Self::new(EpochSnapshot::default())
-    }
-}
-
-impl EpochProvider for AtomicEpochProvider {
-    fn current_epochs(&self) -> EpochSnapshot {
-        EpochSnapshot {
-            lease_epoch: LeaseEpoch::new(self.lease_epoch.load(Ordering::Acquire)),
-            policy_epoch: PolicyEpoch::new(self.policy_epoch.load(Ordering::Acquire)),
-            capability_epoch: CapabilityEpoch::new(self.capability_epoch.load(Ordering::Acquire)),
-        }
-    }
-}
-
-/// Time source abstraction used for acknowledgment timestamps.
-pub trait Clock: Send + Sync {
-    fn now_unix_ms(&self) -> u64;
-}
-
-/// Wall-clock [`Clock`] backed by [`SystemTime::now`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now_unix_ms(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            })
-    }
-}
-
-/// Deterministic controllable [`Clock`] for tests.
-#[derive(Debug)]
-pub struct FixedClock {
-    now_ms: AtomicU64,
-}
-
-impl FixedClock {
-    pub const fn new(initial_unix_ms: u64) -> Self {
-        Self {
-            now_ms: AtomicU64::new(initial_unix_ms),
-        }
-    }
-
-    pub fn set_unix_ms(&self, unix_ms: u64) {
-        self.now_ms.store(unix_ms, Ordering::Release);
-    }
-}
-
-impl Clock for FixedClock {
-    fn now_unix_ms(&self) -> u64 {
-        self.now_ms.load(Ordering::Acquire)
-    }
-}
-
-/// Checked, monotonic, non-wrapping allocator for internal [`LogicalCallId`]s (RFC-0001 B4).
-#[derive(Debug)]
-pub struct LogicalCallIdAllocator {
-    next_id: AtomicU64,
-}
-
-impl LogicalCallIdAllocator {
-    pub const fn new(first_id: LogicalCallId) -> Self {
-        Self {
-            next_id: AtomicU64::new(first_id.as_u64()),
-        }
-    }
-
-    pub fn allocate(&self) -> Result<LogicalCallId, OllamaError> {
-        let mut current = self.next_id.load(Ordering::Acquire);
-        loop {
-            if current == 0 {
-                return Err(OllamaError::IdOverflow(
-                    "logical_call_id counter exhausted (u64::MAX reached)".to_owned(),
-                ));
-            }
-            let next = current.checked_add(1).unwrap_or(0);
-            match self.next_id.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(LogicalCallId::new(current)),
-                Err(observed) => current = observed,
-            }
-        }
-    }
-}
-
-impl Default for LogicalCallIdAllocator {
-    fn default() -> Self {
-        Self::new(LogicalCallId::initial())
     }
 }
