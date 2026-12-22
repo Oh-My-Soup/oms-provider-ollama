@@ -313,25 +313,13 @@ async fn test_1_live_tokio_ndjson_thinking_tools_usage_and_turn2_replay() {
     );
     assert_eq!(res1.tool_calls.len(), 2);
     assert_eq!(res1.tool_calls[0].tool_name, "read_file");
-    assert_eq!(
-        res1.tool_calls[0]
-            .provider_call_id
-            .as_ref()
-            .map(oms_contracts::ProviderCallId::as_str),
-        Some("ollama-call-0")
-    );
+    assert_eq!(res1.tool_calls[0].provider_call_id, None);
     assert_eq!(
         res1.tool_calls[0].arguments_json,
         json!({"path": "Cargo.toml"})
     );
     assert_eq!(res1.tool_calls[1].tool_name, "list_dir");
-    assert_eq!(
-        res1.tool_calls[1]
-            .provider_call_id
-            .as_ref()
-            .map(oms_contracts::ProviderCallId::as_str),
-        Some("ollama-call-1")
-    );
+    assert_eq!(res1.tool_calls[1].provider_call_id, None);
     assert_eq!(res1.tool_calls[1].arguments_json, json!({"dir": "src"}));
     assert_ne!(
         res1.tool_calls[0].logical_call_id,

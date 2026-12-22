@@ -10,20 +10,22 @@
 //!   [`ThinkingCallback`].
 //! - **Flexible Tool Arguments**: Accepts both JSON object `arguments: {...}` AND stringified
 //!   JSON `arguments: "{...}"` while rejecting malformed JSON or non-object arguments fail-closed.
-//! - **RFC-0001 B4 Correlation**: Tracks unique `LogicalCallId`s, synthesizes deterministic
-//!   unique positional `ollama-call-<index>` IDs ONLY when Ollama omits `id`, and rejects
-//!   duplicate or empty explicit call IDs fail-closed BEFORE emitting `ToolCallProposed`.
+//! - **RFC-0001 B4 Correlation**: Tracks unique `LogicalCallId`s, leaves the native ID empty when
+//!   Ollama omits `id`, and rejects duplicate or empty explicit call IDs fail-closed BEFORE
+//!   emitting `ToolCallProposed`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use oms_contracts::{
-    BlobRef, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
+    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
     ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
     ToolCallSpec, TurnId,
 };
+use oms_provider_support::{
+    ReplayPayloadStore, scrub_error_label, scrub_error_message, store_verified_payload,
+};
 pub use oms_provider_support::{ThinkSplitChunk, ThinkTagStreamSplitter, strip_leading_think_tags};
-use oms_provider_support::{scrub_error_label, scrub_error_message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -139,8 +141,9 @@ pub struct ParseContext {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OllamaCallCorrelation {
     pub logical_call_id: LogicalCallId,
-    pub provider_call_id: ProviderCallId,
-    pub synthesized_positional: bool,
+    /// ID from Ollama, which most versions do not send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_call_id: Option<ProviderCallId>,
     pub tool_name: String,
 }
 
@@ -189,26 +192,72 @@ pub async fn parse_ollama_ndjson_chunks<'a, I>(
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
-    let mut framer = NdjsonLineFramer::new(ctx.max_line_bytes);
-    let mut state = OllamaStreamState::default();
-
+    let mut parser = OllamaNdjsonParser::new(ctx, call_ids, thinking_callback, event_tx, None);
     for chunk in chunks {
-        let lines = framer.push(chunk)?;
-        for line in lines {
-            state
-                .handle_line(&line, ctx, thinking_callback, event_tx)
-                .await?;
+        parser.push(chunk).await?;
+    }
+    parser.finish().await
+}
+
+/// Parser of an NDJSON stream that sends the events of each line as soon as it is complete.
+pub(crate) struct OllamaNdjsonParser<'a> {
+    ctx: &'a ParseContext,
+    call_ids: &'a LogicalCallIdAllocator,
+    thinking_callback: Option<&'a ThinkingCallback>,
+    event_tx: &'a mpsc::Sender<ProviderEvent>,
+    replay_store: Option<&'a dyn ReplayPayloadStore>,
+    framer: NdjsonLineFramer,
+    state: OllamaStreamState,
+}
+
+impl<'a> OllamaNdjsonParser<'a> {
+    pub(crate) fn new(
+        ctx: &'a ParseContext,
+        call_ids: &'a LogicalCallIdAllocator,
+        thinking_callback: Option<&'a ThinkingCallback>,
+        event_tx: &'a mpsc::Sender<ProviderEvent>,
+        replay_store: Option<&'a dyn ReplayPayloadStore>,
+    ) -> Self {
+        Self {
+            ctx,
+            call_ids,
+            thinking_callback,
+            event_tx,
+            replay_store,
+            framer: NdjsonLineFramer::new(ctx.max_line_bytes),
+            state: OllamaStreamState::default(),
         }
     }
-    if let Some(trailing) = framer.finish()? {
-        state
-            .handle_line(&trailing, ctx, thinking_callback, event_tx)
-            .await?;
+
+    /// Read the next bytes.
+    pub(crate) async fn push(&mut self, chunk: &[u8]) -> Result<(), OllamaError> {
+        for line in self.framer.push(chunk)? {
+            self.handle_line(&line).await?;
+        }
+        Ok(())
     }
 
-    state
-        .finalize(ctx, call_ids, thinking_callback, event_tx)
-        .await
+    /// End the stream and return the turn.
+    pub(crate) async fn finish(mut self) -> Result<ProviderTurnResult, OllamaError> {
+        if let Some(trailing) = self.framer.finish()? {
+            self.handle_line(&trailing).await?;
+        }
+        self.state
+            .finalize(
+                self.ctx,
+                self.call_ids,
+                self.thinking_callback,
+                self.event_tx,
+                self.replay_store,
+            )
+            .await
+    }
+
+    async fn handle_line(&mut self, line: &str) -> Result<(), OllamaError> {
+        self.state
+            .handle_line(line, self.ctx, self.thinking_callback, self.event_tx)
+            .await
+    }
 }
 
 #[derive(Default)]
@@ -353,6 +402,7 @@ impl OllamaStreamState {
         call_ids: &LogicalCallIdAllocator,
         thinking_callback: Option<&ThinkingCallback>,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        replay_store: Option<&dyn ReplayPayloadStore>,
     ) -> Result<ProviderTurnResult, OllamaError> {
         // Flush any held-back bytes from the inline `<think>` splitter.
         let tail = self.think_splitter.finish();
@@ -373,8 +423,7 @@ impl OllamaStreamState {
 
         // Phase 1: Validate all tool calls & enforce RFC-0001 B4 BEFORE emitting ToolCallProposed!
         let mut seen_explicit_ids: HashMap<String, LogicalCallId> = HashMap::new();
-        let mut all_assigned_ids: HashSet<String> = HashSet::new();
-        let mut validated_calls: Vec<(ToolCallSpec, String, bool)> =
+        let mut validated_calls: Vec<(ToolCallSpec, String)> =
             Vec::with_capacity(self.pending_tool_calls.len());
 
         for (idx, pending) in self.pending_tool_calls.into_iter().enumerate() {
@@ -389,7 +438,7 @@ impl OllamaStreamState {
                 });
             }
 
-            let (provider_call_id, synthesized) = if let Some(raw_id) = pending.explicit_id {
+            let provider_call_id = if let Some(raw_id) = pending.explicit_id {
                 if raw_id.trim().is_empty() {
                     return Err(OllamaError::MalformedNativeCorrelation {
                         kind: MalformedCorrelationKind::EmptyExplicitCallId,
@@ -413,31 +462,21 @@ impl OllamaStreamState {
                     });
                 }
                 seen_explicit_ids.insert(raw_id.clone(), logical_call_id);
-                all_assigned_ids.insert(raw_id.clone());
-                (ProviderCallId::new(raw_id)?, false)
+                Some(ProviderCallId::new(raw_id)?)
             } else {
-                // Ollama's native wire protocol omits call IDs: synthesize a deterministic
-                // unique positional `ollama-call-<index>` ID.
-                let mut synth_idx = idx;
-                let synth_id = loop {
-                    let candidate = format!("ollama-call-{synth_idx}");
-                    if all_assigned_ids.insert(candidate.clone()) {
-                        break candidate;
-                    }
-                    synth_idx += 1;
-                };
-                (ProviderCallId::new(synth_id)?, true)
+                // The wire protocol has no call IDs, and results are matched by order.
+                None
             };
 
             let spec = ToolCallSpec {
                 logical_call_id,
-                provider_call_id: Some(provider_call_id),
+                provider_call_id,
                 provider_item_id: None,
                 execution_owner: ExecutionOwner::Host,
                 tool_name: pending.name,
                 arguments_json: pending.arguments_json,
             };
-            validated_calls.push((spec, pending.raw_arguments_json, synthesized));
+            validated_calls.push((spec, pending.raw_arguments_json));
         }
 
         // Check `done_reason: "load"` with zero visible content (matches upstream ollama.ts #7465).
@@ -467,16 +506,13 @@ impl OllamaStreamState {
 
         let mut tool_calls = Vec::with_capacity(validated_calls.len());
         let mut correlations = Vec::with_capacity(validated_calls.len());
-        for (spec, raw_args, synthesized) in validated_calls {
+        for (spec, raw_args) in validated_calls {
             let logical_id = spec.logical_call_id;
-            if let Some(ref pid) = spec.provider_call_id {
-                correlations.push(OllamaCallCorrelation {
-                    logical_call_id: logical_id,
-                    provider_call_id: pid.clone(),
-                    synthesized_positional: synthesized,
-                    tool_name: spec.tool_name.clone(),
-                });
-            }
+            correlations.push(OllamaCallCorrelation {
+                logical_call_id: logical_id,
+                provider_call_id: spec.provider_call_id.clone(),
+                tool_name: spec.tool_name.clone(),
+            });
             assistant_content.push(ContentBlock::ToolCall(spec.clone()));
             send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
             send_event(
@@ -500,8 +536,7 @@ impl OllamaStreamState {
             };
             let bytes = serde_json::to_vec(&payload)
                 .map_err(|error| OllamaError::Json(error.to_string()))?;
-            let digest = ContentDigest::sha256_of(&bytes);
-            let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
+            let payload_ref = store_verified_payload(replay_store, bytes)?;
             let attachment = ReplayAttachment {
                 owner: ModuleId::new(PROVIDER_MODULE_ID)?,
                 format_version: semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)

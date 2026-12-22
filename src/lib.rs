@@ -13,8 +13,8 @@
 //!   (`max_line_bytes`), forwards `message.thinking` and inline `<think>...</think>` into
 //!   `ProviderEvent::ReasoningDelta` + optional [`ThinkingCallback`], and accepts both
 //!   object and stringified JSON `tool_calls[].function.arguments`.
-//! - **RFC-0001 B4 & B5 Enforcement**: Synthesizes deterministic unique positional
-//!   `ollama-call-<index>` IDs only when Ollama omits call IDs, rejects duplicate/empty
+//! - **RFC-0001 B4 & B5 Enforcement**: Leaves the native call ID empty when Ollama omits it and
+//!   sends tool results in the order of their calls, rejects duplicate/empty
 //!   explicit call IDs or malformed arguments fail-closed, supports optional brokered
 //!   Bearer authentication via [`oms_sdk::HttpCredentialBroker`] (`SecretHandleId`),
 //!   and enforces [`oms_contracts::RedirectPolicy::DenyAll`].
@@ -34,7 +34,7 @@ pub use config::{
     DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
     OLLAMA_CHAT_API_FAMILY, OllamaChatConfig, OllamaReasoningEffort, OllamaRuntimeOptions,
     OllamaThinkValue, PROVIDER_MODULE_ID, PROVIDER_VERSION, StaticEpochProvider, SystemClock,
-    ThinkingCallback, map_ollama_think, normalize_base_url,
+    ThinkingCallback, map_ollama_think, model_family, normalize_base_url,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedOllamaRequest, InMemoryContributionResolver,

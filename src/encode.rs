@@ -10,9 +10,15 @@
 //! - `options`: `num_ctx`, `temperature`, `num_predict`, `top_p`, `top_k`
 //! - `stream`: `true` (default).
 
+use std::collections::HashSet;
+
 use oms_contracts::{
-    ContentBlock, ContentDigest, ExecutionOwner, MessageRole, PromptRegion, ProviderRequestPlan,
-    ReplayCompatibilityKey, ToolDescriptor, ToolOutcome, ToolResultBlock,
+    CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
+    ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ToolDescriptor, ToolOutcome,
+    ToolResultBlock,
+};
+use oms_provider_support::{
+    extract_host_call_order, resolve_request_contributions, turn_local_position,
 };
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
@@ -199,6 +205,7 @@ pub fn encode_ollama_chat_request_with_options(
 ) -> Result<EncodedOllamaRequest, OllamaError> {
     config.validate()?;
     let model = effective_model(config, plan).to_owned();
+    let compatibility_key = config.compatibility_key_for_model(&model);
 
     let mut messages: Vec<Value> = Vec::new();
     let mut static_system_prefix_count = 0usize;
@@ -209,28 +216,40 @@ pub fn encode_ollama_chat_request_with_options(
             static_system_prefix_count += 1;
         }
     }
-    if let Some(resolver) = opts.contribution_resolver {
-        for receipt in &plan.rendered_contributions {
-            if matches!(
-                receipt.placement,
-                PromptRegion::SystemInstructions
-                    | PromptRegion::SessionStartMemory
-                    | PromptRegion::CompactionEpoch
-            ) {
-                if let Some(text) = resolver.resolve_contribution(receipt) {
-                    if !text.trim().is_empty() {
-                        messages.push(json!({ "role": "system", "content": text }));
-                        static_system_prefix_count += 1;
-                    }
-                }
-            }
-        }
+    let embedded_injection_ids: HashSet<&str> = plan
+        .messages
+        .iter()
+        .flat_map(|message| &message.injection_receipts)
+        .map(|receipt| receipt.injection_id.as_str())
+        .collect();
+    let contributions = resolve_request_contributions(
+        plan,
+        &embedded_injection_ids,
+        opts.contribution_resolver,
+        None,
+    )?;
+    for text in contributions.system {
+        messages.push(json!({ "role": "system", "content": text }));
+        static_system_prefix_count += 1;
     }
+    // Memory has no system authority.
+    messages.extend(contributions.prefix.iter().map(|text| user_message(text)));
+    let turn_local_index = turn_local_position(&plan.messages);
+    let mut turn_local = contributions
+        .turn_local
+        .iter()
+        .map(|text| user_message(text));
 
     let mut covered_entries = Vec::with_capacity(plan.messages.len());
+    let mut call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
+    let mut remaining = plan.messages.as_slice();
 
-    for msg in &plan.messages {
+    while let Some((msg, rest)) = remaining.split_first() {
+        if covered_entries.len() == turn_local_index {
+            messages.extend(&mut turn_local);
+        }
         covered_entries.push(msg.entry_id);
+        remaining = rest;
         match msg.role {
             MessageRole::System | MessageRole::Developer => {
                 let text = join_text_blocks(&msg.content);
@@ -243,6 +262,7 @@ pub fn encode_ollama_chat_request_with_options(
                 messages.push(json!({ "role": "user", "content": text }));
             }
             MessageRole::Assistant => {
+                call_order = extract_host_call_order(msg);
                 let mut text_parts: Vec<String> = Vec::new();
                 let mut thinking_parts: Vec<String> = Vec::new();
                 let mut tool_calls: Vec<Value> = Vec::new();
@@ -302,22 +322,35 @@ pub fn encode_ollama_chat_request_with_options(
                 messages.push(Value::Object(obj));
             }
             MessageRole::Tool => {
-                for block in &msg.content {
-                    if let ContentBlock::ToolResult(ToolResultBlock {
-                        tool_name, outcome, ..
-                    }) = block
-                    {
-                        let content = encode_tool_outcome(outcome);
-                        messages.push(json!({
-                            "role": "tool",
-                            "tool_name": tool_name,
-                            "content": content
-                        }));
-                    }
+                let mut results: Vec<&ToolResultBlock> = tool_results(msg).collect();
+                while let Some((next, rest)) = remaining
+                    .split_first()
+                    .filter(|(next, _)| next.role == MessageRole::Tool)
+                {
+                    covered_entries.push(next.entry_id);
+                    results.extend(tool_results(next));
+                    remaining = rest;
+                }
+                // Ollama has no call IDs. It matches results to calls by their order.
+                results.sort_by_key(|result| {
+                    call_order
+                        .iter()
+                        .position(|(call_id, _)| *call_id == result.logical_call_id)
+                        .unwrap_or(usize::MAX)
+                });
+                for result in results {
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_name": result.tool_name,
+                        "content": encode_tool_outcome(&result.outcome)
+                    }));
                 }
             }
         }
     }
+
+    // Without a user message they come last.
+    messages.extend(turn_local);
 
     // Match upstream ollama.ts (#7465): if a request carries no `user` message at all,
     // demote the last non-prefix `system` turn to `user` so Ollama doesn't exit with
@@ -373,7 +406,18 @@ pub fn encode_ollama_chat_request_with_options(
         body_bytes,
         next_projection_digest,
         covered_entries,
-        compatibility_key: config.compatibility_key(),
+        compatibility_key,
+    })
+}
+
+fn user_message(text: &str) -> Value {
+    json!({ "role": "user", "content": text })
+}
+
+fn tool_results(message: &CanonicalMessage) -> impl Iterator<Item = &ToolResultBlock> {
+    message.content.iter().filter_map(|block| match block {
+        ContentBlock::ToolResult(result) => Some(result),
+        _ => None,
     })
 }
 

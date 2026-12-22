@@ -59,6 +59,16 @@ pub fn normalize_base_url(base_url: Option<&str>) -> String {
     format!("{trimmed}/api/chat")
 }
 
+/// Family of `model` for the replay compatibility key: the name without its tag, such as `qwen3`
+/// for `qwen3:32b`. Ollama names the size and quantization in the tag.
+pub fn model_family(model: &str) -> String {
+    let name = model.trim().to_ascii_lowercase();
+    match name.rsplit_once(':') {
+        Some((family, tag)) if !tag.contains('/') => family.to_owned(),
+        _ => name,
+    }
+}
+
 /// OMS reasoning effort level mapped into Ollama's top-level `"think"` parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -162,7 +172,8 @@ pub struct OllamaChatConfig {
     /// Optional opaque host-brokered secret handle for Bearer auth (None for local Ollama).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_handle: Option<SecretHandleId>,
-    /// Model compatibility class scoped into [`ReplayCompatibilityKey`].
+    /// Compatibility class scoped into [`ReplayCompatibilityKey`], together with the model
+    /// family.
     pub compat_class: String,
     /// Encoding revision scoped into [`ReplayCompatibilityKey`].
     pub encoding_rev: String,
@@ -356,12 +367,17 @@ impl OllamaChatConfig {
 
     /// Derive the [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s.
     pub fn compatibility_key(&self) -> ReplayCompatibilityKey {
+        self.compatibility_key_for_model(&self.model)
+    }
+
+    /// Like [`Self::compatibility_key`], for a request to `model` instead of the configured model.
+    pub fn compatibility_key_for_model(&self, model: &str) -> ReplayCompatibilityKey {
         ReplayCompatibilityKey {
             provider_impl: PROVIDER_MODULE_ID.to_owned(),
             api_family: OLLAMA_CHAT_API_FAMILY.to_owned(),
             endpoint: self.endpoint_url.clone(),
             account_scope: self.account_affinity.clone(),
-            model_compat_class: self.compat_class.clone(),
+            model_compat_class: format!("{}:{}", self.compat_class, model_family(model)),
             encoding_rev: self.encoding_rev.clone(),
         }
     }

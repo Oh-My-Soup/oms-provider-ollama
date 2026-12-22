@@ -3,7 +3,7 @@
 use std::fmt;
 
 use oms_contracts::{ContractError, LogicalCallId};
-use oms_provider_support::LogicalCallIdsExhausted;
+use oms_provider_support::{LogicalCallIdsExhausted, UnresolvedContribution};
 use oms_sdk::SdkError;
 use thiserror::Error;
 
@@ -65,6 +65,10 @@ pub enum OllamaError {
     /// Checked non-wrapping identifier counter overflowed `u64::MAX`.
     #[error("checked identifier overflow: {0}")]
     IdOverflow(String),
+
+    /// A prompt contribution of the plan has no stored text.
+    #[error(transparent)]
+    UnresolvedContribution(#[from] UnresolvedContribution),
 
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]

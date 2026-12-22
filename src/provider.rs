@@ -6,11 +6,12 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ContentBlock, HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent,
-    ProviderRequestPlan, ProviderTurnResult,
+    ContentBlock, CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints,
+    ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
 };
 use oms_provider_support::{
-    ProjectionOutline, parse_error_json, scrub_error_message, scrub_raw_body_excerpt,
+    ProjectionOutline, ReplayPayloadStore, ResponseBody, parse_error_json, scrub_error_message,
+    scrub_raw_body_excerpt,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -25,7 +26,7 @@ use crate::{
         encode_ollama_chat_request_with_options,
     },
     error::OllamaError,
-    parse::{ParseContext, parse_ollama_ndjson_bytes},
+    parse::{OllamaNdjsonParser, ParseContext},
 };
 
 /// Native Ollama `/api/chat` NDJSON provider (OMS v2 Slot 1).
@@ -42,6 +43,7 @@ pub struct OllamaChatProvider {
     clock: Arc<dyn Clock>,
     contribution_resolver: Option<Arc<dyn ContributionResolver>>,
     thinking_callback: Option<ThinkingCallback>,
+    replay_store: Option<Arc<dyn ReplayPayloadStore>>,
     logical_call_ids: LogicalCallIdAllocator,
 }
 
@@ -59,6 +61,7 @@ impl OllamaChatProvider {
             clock: Arc::new(SystemClock),
             contribution_resolver: None,
             thinking_callback: None,
+            replay_store: None,
             logical_call_ids: LogicalCallIdAllocator::default(),
         })
     }
@@ -80,6 +83,12 @@ impl OllamaChatProvider {
 
     pub fn with_thinking_callback(mut self, callback: ThinkingCallback) -> Self {
         self.thinking_callback = Some(callback);
+        self
+    }
+
+    /// Keep the payloads of replay attachments in `store`.
+    pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
+        self.replay_store = Some(store);
         self
     }
 
@@ -135,6 +144,10 @@ impl OllamaChatProvider {
             ),
             None => (None, None, None),
         };
+        let credential_scope = secret_handle.is_some().then(|| CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: self.config.account_affinity.clone(),
+        });
 
         Ok(HttpBrokerRequest {
             method: "POST".to_owned(),
@@ -144,6 +157,7 @@ impl OllamaChatProvider {
             secret_handle,
             credential_header,
             credential_prefix,
+            credential_scope,
             redirect_policy: self.config.redirect_policy.clone(),
             timeout_ms: self.config.timeout_ms,
             lease_epoch: epochs.lease_epoch,
@@ -158,7 +172,7 @@ impl OllamaChatProvider {
         &self,
         plan: &ProviderRequestPlan,
     ) -> ProjectionConstraints {
-        ProjectionOutline::new(&plan.messages).into_constraints(
+        ProjectionOutline::with_positional_results(&plan.messages).into_constraints(
             &[
                 "preserve_atomic_tool_call_result_pairs",
                 "preserve_tool_name_on_tool_results",
@@ -168,6 +182,8 @@ impl OllamaChatProvider {
     }
 
     /// Execute a streaming Ollama `/api/chat` turn returning strongly typed [`OllamaError`].
+    ///
+    /// Events are sent line by line as the response arrives.
     pub async fn stream_turn_typed(
         &self,
         plan: ProviderRequestPlan,
@@ -181,17 +197,13 @@ impl OllamaChatProvider {
         let encoded = encode_ollama_chat_request_with_options(&self.config, &plan, &encode_opts)?;
         let http_req = self.build_http_request(&encoded)?;
 
-        let http_resp = self
-            .http_broker
-            .execute_http(http_req)
-            .await
-            .map_err(OllamaError::Broker)?;
+        let mut response = ResponseBody::new(self.http_broker.execute_http_stream(http_req).await?);
 
-        if !(200..300).contains(&http_resp.status) {
-            let body_excerpt = parse_http_error_excerpt(&http_resp.body);
+        let status = response.status();
+        if !(200..300).contains(&status) {
             return Err(OllamaError::HttpStatus {
-                status: http_resp.status,
-                body_excerpt,
+                status,
+                body_excerpt: parse_http_error_excerpt(&response.read_error_body().await),
             });
         }
 
@@ -204,14 +216,17 @@ impl OllamaChatProvider {
             max_line_bytes: self.config.max_line_bytes,
         };
 
-        parse_ollama_ndjson_bytes(
-            &http_resp.body,
+        let mut parser = OllamaNdjsonParser::new(
             &parse_ctx,
             &self.logical_call_ids,
             self.thinking_callback.as_ref(),
             &event_tx,
-        )
-        .await
+            self.replay_store.as_deref(),
+        );
+        while let Some(chunk) = response.next_chunk().await? {
+            parser.push(&chunk).await?;
+        }
+        parser.finish().await
     }
 }
 

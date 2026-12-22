@@ -16,6 +16,12 @@ Select it with `--provider ollama`. The default model is `qwen3:32b`. A local se
 | `OLLAMA_BASE_URL` | Optional. Used when `OLLAMA_HOST` is not set |
 | `OLLAMA_API_KEY` | Optional. Bearer token |
 
+## Behavior
+
+- Replies are streamed line by line as they arrive. `timeout_ms` limits the time without new data.
+- Ollama matches tool results by their order, so calls without an ID keep none and results follow the order of the calls.
+- Memory is sent as user messages. Recall for the current turn is placed before the last user message, so that the prompt cache of the older history stays valid. Only system instructions have the system role.
+
 ## Permissions
 
 - Network: `http://127.0.0.1:11434`, `https://ollama.com`
