@@ -457,3 +457,12 @@ async fn a_stream_that_ends_too_early_is_an_error() {
     let result = run_records(&[partial, json!({"done": true})]).await;
     assert_eq!(result.unwrap().assistant_content, [text("Hel")]);
 }
+
+#[tokio::test]
+async fn a_null_error_is_not_an_error() {
+    let record = json!({
+        "error": null, "message": {"role": "assistant", "content": "Hello"}, "done": true
+    });
+    let result = run_records(&[record]).await;
+    assert_eq!(result.unwrap().assistant_content, [text("Hello")]);
+}

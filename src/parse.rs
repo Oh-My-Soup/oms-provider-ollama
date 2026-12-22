@@ -290,7 +290,7 @@ impl OllamaStreamState {
         };
 
         // Top-level Ollama error record (e.g. `{"error": "model not found"}`).
-        if let Some(err_val) = obj.get("error") {
+        if let Some(err_val) = obj.get("error").filter(|error| !error.is_null()) {
             let msg = err_val.as_str().map_or_else(
                 || scrub_error_message(&err_val.to_string()),
                 scrub_error_message,
