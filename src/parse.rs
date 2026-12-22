@@ -404,6 +404,13 @@ impl OllamaStreamState {
         event_tx: &mpsc::Sender<ProviderEvent>,
         replay_store: Option<&dyn ReplayPayloadStore>,
     ) -> Result<ProviderTurnResult, OllamaError> {
+        if !self.saw_done {
+            return Err(OllamaError::MalformedResponse(
+                "Ollama stream ended before the `done` record, so the reply is incomplete"
+                    .to_owned(),
+            ));
+        }
+
         // Flush any held-back bytes from the inline `<think>` splitter.
         let tail = self.think_splitter.finish();
         if !tail.thinking_delta.is_empty() {

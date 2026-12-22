@@ -13,7 +13,8 @@ use oms_contracts::{
     ContentBlock, ContentDigest, DeliveryState, ExecutionContextScope, ExecutionOwner,
     HttpBrokerRequest, HttpBrokerResponse, InjectionReceipt, LogicalCallId, MessageRole,
     PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderRequestPlan,
-    RunId, SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    ProviderTurnResult, RunId, SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock,
+    TurnId,
 };
 use oms_provider_ollama::{
     EncodeOptions, FixedClock, OllamaChatConfig, OllamaChatProvider, OllamaCorrelationPayload,
@@ -432,4 +433,27 @@ fn a_new_recall_leaves_the_older_history_unchanged() {
         contents_with("recall-1")[..3],
         contents_with("recall-2")[..3]
     );
+}
+
+/// Run one turn whose reply is `records` and then the end of the connection.
+async fn run_records(records: &[Value]) -> Result<ProviderTurnResult, OllamaError> {
+    let broker = Arc::new(ScriptedBroker::default());
+    let lines: Vec<String> = records.iter().map(|record| format!("{record}\n")).collect();
+    let chunks: Vec<&[u8]> = lines.iter().map(String::as_bytes).collect();
+    broker.respond(200, &chunks);
+    let (events, _received) = mpsc::channel(32);
+    let request = plan(1, vec![message(1, MessageRole::User, vec![text("hi")])]);
+    provider(&broker).stream_turn_typed(request, events).await
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_too_early_is_an_error() {
+    let partial = json!({"message": {"role": "assistant", "content": "Hel"}, "done": false});
+    let error = run_records(std::slice::from_ref(&partial))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("ended before"), "{error}");
+
+    let result = run_records(&[partial, json!({"done": true})]).await;
+    assert_eq!(result.unwrap().assistant_content, [text("Hel")]);
 }
