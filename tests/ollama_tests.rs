@@ -2,6 +2,7 @@
 //! (RFC-0001 v5 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
     collections::BTreeMap,
@@ -69,9 +70,9 @@ async fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
     let mut content_length = 0usize;
 
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
+        if let Some((raw_name, raw_value)) = line.split_once(':') {
+            let key = raw_name.trim().to_ascii_lowercase();
+            let val = raw_value.trim().to_owned();
             if key == "content-length" {
                 content_length = val.parse::<usize>().unwrap_or(0);
             }
@@ -95,6 +96,15 @@ async fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
         headers,
         body,
     }
+}
+
+fn ndjson_body(records: &[Value]) -> String {
+    let mut body = String::new();
+    for record in records {
+        body.push_str(&serde_json::to_string(record).unwrap());
+        body.push('\n');
+    }
+    body
 }
 
 fn sample_read_file_tool() -> ToolDescriptor {
@@ -203,7 +213,7 @@ async fn test_1_live_tokio_ndjson_thinking_tools_usage_and_turn2_replay() {
     let captured_reqs = Arc::new(Mutex::new(Vec::<CapturedHttpRequest>::new()));
     let captured_srv = Arc::clone(&captured_reqs);
 
-    let turn1_ndjson = [
+    let turn1_ndjson = ndjson_body(&[
         json!({"model":"qwen3:32b","message":{"role":"assistant","thinking":"Step 1: check files. ","content":""},"done":false}),
         json!({"model":"qwen3:32b","message":{"role":"assistant","thinking":"Step 2: invoke tools.","content":""},"done":false}),
         json!({"model":"qwen3:32b","message":{"role":"assistant","content":"Inspecting workspace now."},"done":false}),
@@ -228,19 +238,13 @@ async fn test_1_live_tokio_ndjson_thinking_tools_usage_and_turn2_replay() {
             "prompt_eval_cached_count":40,
             "eval_count":35
         }),
-    ]
-    .iter()
-    .map(|v| format!("{}\n", serde_json::to_string(v).unwrap()))
-    .collect::<String>();
+    ]);
 
-    let turn2_ndjson = [
+    let turn2_ndjson = ndjson_body(&[
         json!({"model":"qwen3:32b","message":{"role":"assistant","content":"Found oms-provider-ollama "},"done":false}),
         json!({"model":"qwen3:32b","message":{"role":"assistant","content":"with 6 source files."},"done":false}),
         json!({"model":"qwen3:32b","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":210,"prompt_eval_cached_count":140,"eval_count":12}),
-    ]
-    .iter()
-    .map(|v| format!("{}\n", serde_json::to_string(v).unwrap()))
-    .collect::<String>();
+    ]);
 
     let server_task = tokio::spawn(async move {
         for body in [turn1_ndjson, turn2_ndjson] {
@@ -313,7 +317,7 @@ async fn test_1_live_tokio_ndjson_thinking_tools_usage_and_turn2_replay() {
         res1.tool_calls[0]
             .provider_call_id
             .as_ref()
-            .map(|id| id.as_str()),
+            .map(oms_contracts::ProviderCallId::as_str),
         Some("ollama-call-0")
     );
     assert_eq!(
@@ -325,7 +329,7 @@ async fn test_1_live_tokio_ndjson_thinking_tools_usage_and_turn2_replay() {
         res1.tool_calls[1]
             .provider_call_id
             .as_ref()
-            .map(|id| id.as_str()),
+            .map(oms_contracts::ProviderCallId::as_str),
         Some("ollama-call-1")
     );
     assert_eq!(res1.tool_calls[1].arguments_json, json!({"dir": "src"}));
@@ -336,7 +340,7 @@ async fn test_1_live_tokio_ndjson_thinking_tools_usage_and_turn2_replay() {
     assert!(
         events1
             .iter()
-            .any(|e| matches!(e, ProviderEvent::UsageUpdate(_)))
+            .any(|event| matches!(event, ProviderEvent::UsageUpdate(_)))
     );
 
     // Execute Turn 2 replaying assistant turn + role: "tool" results!
@@ -440,17 +444,14 @@ async fn test_2_inline_think_tag_fallback_splitter_and_callback() {
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
 
-    let ndjson = [
+    let ndjson = ndjson_body(&[
         json!({"message":{"role":"assistant","content":"<"},"done":false}),
         json!({"message":{"role":"assistant","content":"thi"},"done":false}),
         json!({"message":{"role":"assistant","content":"nk>Plan "},"done":false}),
         json!({"message":{"role":"assistant","content":"carefully</th"},"done":false}),
         json!({"message":{"role":"assistant","content":"ink>\nVisible "},"done":false}),
         json!({"message":{"role":"assistant","content":"answer."},"done":true,"done_reason":"stop","prompt_eval_count":10,"eval_count":5}),
-    ]
-    .iter()
-    .map(|v| format!("{}\n", serde_json::to_string(v).unwrap()))
-    .collect::<String>();
+    ]);
 
     let server_task = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -472,7 +473,9 @@ async fn test_2_inline_think_tag_fallback_splitter_and_callback() {
     let cb_clone = Arc::clone(&cb_buf);
     let provider = OllamaChatProvider::new(cfg, broker)
         .unwrap()
-        .with_thinking_callback(Arc::new(move |d| cb_clone.lock().unwrap().push_str(d)));
+        .with_thinking_callback(Arc::new(move |delta| {
+            cb_clone.lock().unwrap().push_str(delta);
+        }));
 
     let plan = mk_plan(
         1,
@@ -497,7 +500,7 @@ async fn test_2_inline_think_tag_fallback_splitter_and_callback() {
     assert_eq!(cb_buf.lock().unwrap().as_str(), "Plan carefully");
     let visible: String = events
         .iter()
-        .filter_map(|e| match e {
+        .filter_map(|event| match event {
             ProviderEvent::TextDelta { delta } => Some(delta.as_str()),
             _ => None,
         })
@@ -717,8 +720,8 @@ async fn test_4_top_level_error_and_b4_duplicate_call_ids_and_malformed_args() {
         }
         other => panic!("expected MalformedNativeCorrelation(DuplicateCallId), got {other:?}"),
     }
-    assert!(!ev_dup.iter().any(|e| matches!(
-        e,
+    assert!(!ev_dup.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -736,8 +739,8 @@ async fn test_4_top_level_error_and_b4_duplicate_call_ids_and_malformed_args() {
             ..
         }
     ));
-    assert!(!ev_empty.iter().any(|e| matches!(
-        e,
+    assert!(!ev_empty.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -749,8 +752,8 @@ async fn test_4_top_level_error_and_b4_duplicate_call_ids_and_malformed_args() {
         .expect_err("malformed tool arguments must fail closed");
     let ev_bad = drain_events(rx_bad).await;
     assert!(matches!(err_bad, OllamaError::MalformedResponse(_)));
-    assert!(!ev_bad.iter().any(|e| matches!(
-        e,
+    assert!(!ev_bad.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -946,15 +949,13 @@ async fn test_6_utf8_multibyte_emoji_cjk_1byte_splits_and_line_cap() {
     drop(tx);
     let events = drain_events(rx).await;
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ProviderEvent::TextDelta { delta } if delta == content_utf8))
-    );
-    assert!(
         events.iter().any(
-            |e| matches!(e, ProviderEvent::ReasoningDelta { delta } if delta == thinking_utf8)
+            |event| matches!(event, ProviderEvent::TextDelta { delta } if delta == content_utf8)
         )
     );
+    assert!(events.iter().any(
+        |event| matches!(event, ProviderEvent::ReasoningDelta { delta } if delta == thinking_utf8)
+    ));
 
     assert_eq!(
         result.assistant_content,
@@ -998,19 +999,19 @@ fn test_7_oms_module_toml_contract_validation() {
         iface
             .negotiated_features
             .iter()
-            .any(|f| f == "streaming_ndjson")
+            .any(|feature| feature == "streaming_ndjson")
     );
     assert!(
         iface
             .negotiated_features
             .iter()
-            .any(|f| f == "schema_sanitization")
+            .any(|feature| feature == "schema_sanitization")
     );
     assert!(
         iface
             .negotiated_features
             .iter()
-            .any(|f| f == "brokered_optional_bearer")
+            .any(|feature| feature == "brokered_optional_bearer")
     );
 
     assert!(iface.capabilities.iter().any(|cap| matches!(

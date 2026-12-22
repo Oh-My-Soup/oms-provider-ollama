@@ -68,34 +68,30 @@ impl NdjsonLineFramer {
     /// non-empty NDJSON line delimited by `\n`.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, OllamaError> {
         let mut lines = Vec::new();
-        let mut start = 0usize;
 
-        while start < chunk.len() {
-            if let Some(rel_nl) = chunk[start..].iter().position(|&b| b == b'\n') {
-                let seg = &chunk[start..start + rel_nl];
-                let line_len = self.buf.len().saturating_add(seg.len());
+        for piece in chunk.split_inclusive(|&byte| byte == b'\n') {
+            if let Some((&b'\n', segment)) = piece.split_last() {
+                let line_len = self.buf.len().saturating_add(segment.len());
                 if line_len > self.max_line_bytes {
                     self.buf.clear();
                     return Err(OllamaError::LineLimitExceeded {
                         max_bytes: self.max_line_bytes,
                     });
                 }
-                self.buf.extend_from_slice(seg);
+                self.buf.extend_from_slice(segment);
                 let raw_line = std::mem::take(&mut self.buf);
                 if let Some(line) = decode_trimmed_line(raw_line)? {
                     lines.push(line);
                 }
-                start += rel_nl + 1;
             } else {
-                let rest = &chunk[start..];
-                if self.buf.len().saturating_add(rest.len()) > self.max_line_bytes {
+                // Only the final piece can lack a newline.
+                if self.buf.len().saturating_add(piece.len()) > self.max_line_bytes {
                     self.buf.clear();
                     return Err(OllamaError::LineLimitExceeded {
                         max_bytes: self.max_line_bytes,
                     });
                 }
-                self.buf.extend_from_slice(rest);
-                break;
+                self.buf.extend_from_slice(piece);
             }
         }
 
@@ -116,13 +112,13 @@ fn decode_trimmed_line(mut raw: Vec<u8>) -> Result<Option<String>, OllamaError> 
     if raw.last() == Some(&b'\r') {
         raw.pop();
     }
-    let s = String::from_utf8(raw).map_err(|e| {
-        OllamaError::MalformedResponse(format!("invalid UTF-8 in NDJSON line: {e}"))
+    let line = String::from_utf8(raw).map_err(|error| {
+        OllamaError::MalformedResponse(format!("invalid UTF-8 in NDJSON line: {error}"))
     })?;
-    if s.trim().is_empty() {
+    if line.trim().is_empty() {
         Ok(None)
     } else {
-        Ok(Some(s))
+        Ok(Some(line))
     }
 }
 
@@ -199,10 +195,7 @@ impl ThinkTagStreamSplitter {
                     }
                     if THINK_OPEN_TAG.starts_with(trimmed) {
                         if ws_len > MAX_LEADING_WS_HOLDBACK {
-                            let prefix = trimmed.to_owned();
-                            out.text_delta.push_str(&self.buf[..ws_len]);
-                            self.buf.clear();
-                            self.buf.push_str(&prefix);
+                            out.text_delta.push_str(self.buf.drain(..ws_len).as_str());
                         }
                         break;
                     }
@@ -235,27 +228,22 @@ impl ThinkTagStreamSplitter {
 
     fn process_in_think(&mut self, incoming: &str, out: &mut ThinkSplitChunk) {
         self.buf.push_str(incoming);
-        if let Some(close_idx) = self.buf.find(THINK_CLOSE_TAG) {
-            if close_idx > 0 {
-                out.thinking_delta.push_str(&self.buf[..close_idx]);
-            }
-            let after_close = self.buf[close_idx + THINK_CLOSE_TAG.len()..].to_owned();
-            self.buf.clear();
+        if let Some((thinking, after_close)) = self.buf.split_once(THINK_CLOSE_TAG) {
+            out.thinking_delta.push_str(thinking);
             self.state = SplitterState::SkipPostThinkNewlines;
             let stripped = after_close.trim_start_matches(['\r', '\n']);
             if !stripped.is_empty() {
                 self.state = SplitterState::Visible;
                 out.text_delta.push_str(stripped);
             }
+            self.buf.clear();
             return;
         }
         let holdback = longest_close_tag_prefix_suffix(&self.buf);
         let emit_end = self.buf.len() - holdback;
         if emit_end > 0 {
-            out.thinking_delta.push_str(&self.buf[..emit_end]);
-            let tail = self.buf[emit_end..].to_owned();
-            self.buf.clear();
-            self.buf.push_str(&tail);
+            out.thinking_delta
+                .push_str(self.buf.drain(..emit_end).as_str());
         }
     }
 
@@ -281,13 +269,15 @@ impl ThinkTagStreamSplitter {
     }
 }
 
-fn longest_close_tag_prefix_suffix(s: &str) -> usize {
+fn longest_close_tag_prefix_suffix(text: &str) -> usize {
     let close_bytes = THINK_CLOSE_TAG.as_bytes();
-    let max_k = s.len().min(close_bytes.len() - 1);
-    for k in (1..=max_k).rev() {
-        let split_at = s.len() - k;
-        if s.is_char_boundary(split_at) && s.as_bytes()[split_at..] == close_bytes[..k] {
-            return k;
+    let max_len = text.len().min(close_bytes.len() - 1);
+    for len in (1..=max_len).rev() {
+        let split_at = text.len() - len;
+        if text.is_char_boundary(split_at)
+            && text.as_bytes().get(split_at..) == close_bytes.get(..len)
+        {
+            return len;
         }
     }
     0
@@ -412,8 +402,8 @@ impl OllamaStreamState {
         thinking_callback: Option<&ThinkingCallback>,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<(), OllamaError> {
-        let record: Value = serde_json::from_str(line).map_err(|e| {
-            OllamaError::MalformedResponse(format!("invalid JSON in Ollama NDJSON line: {e}"))
+        let record: Value = serde_json::from_str(line).map_err(|error| {
+            OllamaError::MalformedResponse(format!("invalid JSON in Ollama NDJSON line: {error}"))
         })?;
         let Some(obj) = record.as_object() else {
             return Err(OllamaError::MalformedResponse(
@@ -425,8 +415,7 @@ impl OllamaStreamState {
         if let Some(err_val) = obj.get("error") {
             let msg = err_val
                 .as_str()
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| err_val.to_string());
+                .map_or_else(|| err_val.to_string(), ToOwned::to_owned);
             if !msg.is_empty() {
                 return Err(OllamaError::ProviderStreamError { message: msg });
             }
@@ -570,46 +559,43 @@ impl OllamaStreamState {
                 });
             }
 
-            let (provider_call_id, synthesized) = match pending.explicit_id {
-                Some(raw_id) => {
-                    if raw_id.trim().is_empty() {
-                        return Err(OllamaError::MalformedNativeCorrelation {
-                            kind: MalformedCorrelationKind::EmptyExplicitCallId,
-                            logical_call_ids: vec![logical_call_id],
-                            native_call_id: None,
-                            detail: format!(
-                                "Ollama tool_call `{}` at index {idx} carried an empty explicit id",
-                                pending.name
-                            ),
-                        });
-                    }
-                    if let Some(&first_logical) = seen_explicit_ids.get(&raw_id) {
-                        return Err(OllamaError::MalformedNativeCorrelation {
-                            kind: MalformedCorrelationKind::DuplicateCallId,
-                            logical_call_ids: vec![first_logical, logical_call_id],
-                            native_call_id: Some(raw_id.clone()),
-                            detail: format!(
-                                "Ollama tool_calls batch contained duplicate explicit call id `{raw_id}`"
-                            ),
-                        });
-                    }
-                    seen_explicit_ids.insert(raw_id.clone(), logical_call_id);
-                    all_assigned_ids.insert(raw_id.clone());
-                    (ProviderCallId::new(raw_id)?, false)
+            let (provider_call_id, synthesized) = if let Some(raw_id) = pending.explicit_id {
+                if raw_id.trim().is_empty() {
+                    return Err(OllamaError::MalformedNativeCorrelation {
+                        kind: MalformedCorrelationKind::EmptyExplicitCallId,
+                        logical_call_ids: vec![logical_call_id],
+                        native_call_id: None,
+                        detail: format!(
+                            "Ollama tool_call `{}` at index {idx} carried an empty explicit id",
+                            pending.name
+                        ),
+                    });
                 }
-                None => {
-                    // Ollama's native wire protocol omits call IDs: synthesize a deterministic
-                    // unique positional `ollama-call-<index>` ID.
-                    let mut synth_idx = idx;
-                    let synth_id = loop {
-                        let candidate = format!("ollama-call-{synth_idx}");
-                        if all_assigned_ids.insert(candidate.clone()) {
-                            break candidate;
-                        }
-                        synth_idx += 1;
-                    };
-                    (ProviderCallId::new(synth_id)?, true)
+                if let Some(&first_logical) = seen_explicit_ids.get(&raw_id) {
+                    return Err(OllamaError::MalformedNativeCorrelation {
+                        kind: MalformedCorrelationKind::DuplicateCallId,
+                        logical_call_ids: vec![first_logical, logical_call_id],
+                        native_call_id: Some(raw_id.clone()),
+                        detail: format!(
+                            "Ollama tool_calls batch contained duplicate explicit call id `{raw_id}`"
+                        ),
+                    });
                 }
+                seen_explicit_ids.insert(raw_id.clone(), logical_call_id);
+                all_assigned_ids.insert(raw_id.clone());
+                (ProviderCallId::new(raw_id)?, false)
+            } else {
+                // Ollama's native wire protocol omits call IDs: synthesize a deterministic
+                // unique positional `ollama-call-<index>` ID.
+                let mut synth_idx = idx;
+                let synth_id = loop {
+                    let candidate = format!("ollama-call-{synth_idx}");
+                    if all_assigned_ids.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                    synth_idx += 1;
+                };
+                (ProviderCallId::new(synth_id)?, true)
             };
 
             let spec = ToolCallSpec {
@@ -681,14 +667,14 @@ impl OllamaStreamState {
                 covered_entries: ctx.covered_entries.clone(),
                 correlations,
             };
-            let bytes =
-                serde_json::to_vec(&payload).map_err(|e| OllamaError::Json(e.to_string()))?;
+            let bytes = serde_json::to_vec(&payload)
+                .map_err(|error| OllamaError::Json(error.to_string()))?;
             let digest = ContentDigest::sha256_of(&bytes);
             let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
             let attachment = ReplayAttachment {
                 owner: ModuleId::new(PROVIDER_MODULE_ID)?,
                 format_version: semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
-                    .map_err(|e| OllamaError::MalformedResponse(e.to_string()))?,
+                    .map_err(|error| OllamaError::MalformedResponse(error.to_string()))?,
                 scope: format!("turn:{}:correlations", ctx.turn_id.as_u64()),
                 covered_entries: ctx.covered_entries.clone(),
                 base_projection_digest: ctx.base_projection_digest.clone(),
@@ -729,7 +715,7 @@ fn parse_wire_tool_call(call: &Value) -> Result<PendingToolCall, OllamaError> {
 
     let explicit_id = match call_obj.get("id") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::String(id)) => Some(id.clone()),
         Some(other) => {
             return Err(OllamaError::MalformedResponse(format!(
                 "Ollama tool_calls[].id must be a string, got {other}"
@@ -754,16 +740,17 @@ fn parse_wire_tool_call(call: &Value) -> Result<PendingToolCall, OllamaError> {
         None | Some(Value::Null) => (Value::Object(serde_json::Map::new()), "{}".to_owned()),
         Some(Value::Object(map)) => {
             let val = Value::Object(map.clone());
-            let raw = serde_json::to_string(&val).map_err(|e| OllamaError::Json(e.to_string()))?;
+            let raw = serde_json::to_string(&val)
+                .map_err(|error| OllamaError::Json(error.to_string()))?;
             (val, raw)
         }
         Some(Value::String(raw_str)) => {
             if raw_str.trim().is_empty() {
                 (Value::Object(serde_json::Map::new()), "{}".to_owned())
             } else {
-                let parsed: Value = serde_json::from_str(raw_str).map_err(|e| {
+                let parsed: Value = serde_json::from_str(raw_str).map_err(|error| {
                     OllamaError::MalformedResponse(format!(
-                        "malformed stringified JSON in tool_call `{name}` arguments: {e}"
+                        "malformed stringified JSON in tool_call `{name}` arguments: {error}"
                     ))
                 })?;
                 if !parsed.is_object() {

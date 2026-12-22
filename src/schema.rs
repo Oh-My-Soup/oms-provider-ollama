@@ -92,13 +92,17 @@ fn normalize_object(map: &Map<String, Value>) -> Value {
             if let Value::Array(variants) = child {
                 let mut unique: Vec<&str> = Vec::new();
                 for entry in variants {
-                    if let Some(s) = entry.as_str() {
-                        if !unique.contains(&s) {
-                            unique.push(s);
+                    if let Some(name) = entry.as_str() {
+                        if !unique.contains(&name) {
+                            unique.push(name);
                         }
                     }
                 }
-                let non_null: Vec<&str> = unique.iter().copied().filter(|&s| s != "null").collect();
+                let non_null: Vec<&str> = unique
+                    .iter()
+                    .copied()
+                    .filter(|&name| name != "null")
+                    .collect();
                 if non_null.len() <= 1 {
                     if let Some(single) = non_null.first().or_else(|| unique.first()) {
                         out.insert("type".to_owned(), Value::String((*single).to_owned()));
@@ -106,8 +110,12 @@ fn normalize_object(map: &Map<String, Value>) -> Value {
                         out.insert("type".to_owned(), first_raw.clone());
                     }
                 } else {
-                    type_alternatives =
-                        Some(unique.into_iter().map(|t| json!({ "type": t })).collect());
+                    type_alternatives = Some(
+                        unique
+                            .into_iter()
+                            .map(|kind| json!({ "type": kind }))
+                            .collect(),
+                    );
                 }
                 continue;
             }
@@ -115,11 +123,11 @@ fn normalize_object(map: &Map<String, Value>) -> Value {
 
         let sanitized_child = if SUBSCHEMA_MAP_KEYS.contains(&key.as_str()) {
             if let Value::Object(child_map) = child {
-                let mut m = Map::with_capacity(child_map.len());
-                for (k, v) in child_map {
-                    m.insert(k.clone(), normalize_node(v));
+                let mut normalized = Map::with_capacity(child_map.len());
+                for (name, subschema) in child_map {
+                    normalized.insert(name.clone(), normalize_node(subschema));
                 }
-                Value::Object(m)
+                Value::Object(normalized)
             } else {
                 child.clone()
             }

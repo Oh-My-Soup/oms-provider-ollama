@@ -55,7 +55,7 @@ pub type ThinkingCallback = Arc<dyn Fn(&str) + Send + Sync>;
 ///   explicitly for Ollama Cloud).
 /// - Strips trailing `/` and trailing `/api` (or `/api/chat`) before appending `/api/chat`.
 pub fn normalize_base_url(base_url: Option<&str>) -> String {
-    let raw = base_url.map(str::trim).filter(|s| !s.is_empty());
+    let raw = base_url.map(str::trim).filter(|url| !url.is_empty());
     let base = raw.unwrap_or(DEFAULT_OLLAMA_LOCAL_BASE_URL);
     let mut trimmed = base.trim_end_matches('/');
     if let Some(without_chat) = trimmed.strip_suffix("/api/chat") {
@@ -94,8 +94,8 @@ impl Serialize for OllamaThinkValue {
         S: Serializer,
     {
         match self {
-            Self::Bool(b) => serializer.serialize_bool(*b),
-            Self::Level(s) => serializer.serialize_str(s),
+            Self::Bool(enabled) => serializer.serialize_bool(*enabled),
+            Self::Level(level) => serializer.serialize_str(level),
         }
     }
 }
@@ -317,9 +317,9 @@ impl OllamaChatConfig {
 
     /// Validate structural and security invariants (RFC-0001 R19, B5).
     pub fn validate(&self) -> Result<(), OllamaError> {
-        let parsed = Url::parse(self.endpoint_url.trim()).map_err(|e| {
+        let parsed = Url::parse(self.endpoint_url.trim()).map_err(|error| {
             OllamaError::InvalidConfig(format!(
-                "invalid Ollama endpoint_url `{}`: {e}",
+                "invalid Ollama endpoint_url `{}`: {error}",
                 self.endpoint_url
             ))
         })?;
@@ -417,6 +417,10 @@ impl EpochProvider for StaticEpochProvider {
 
 /// Thread-safe mutable epoch provider for live runtime integration.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "field names mirror `EpochSnapshot` and appear in `Debug` output"
+)]
 pub struct AtomicEpochProvider {
     lease_epoch: AtomicU64,
     policy_epoch: AtomicU64,
@@ -471,8 +475,9 @@ impl Clock for SystemClock {
     fn now_unix_ms(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
     }
 }
 

@@ -106,9 +106,10 @@ pub fn compute_projection_digest(
         "endpoint": config.endpoint_url,
         "model": effective_model(config, plan),
         "messages": plan.messages,
-        "tools": plan.tools.iter().map(|t| &t.tool_id).collect::<Vec<_>>(),
+        "tools": plan.tools.iter().map(|tool| &tool.tool_id).collect::<Vec<_>>(),
     });
-    let bytes = serde_json::to_vec(&digest_input).map_err(|e| OllamaError::Json(e.to_string()))?;
+    let bytes =
+        serde_json::to_vec(&digest_input).map_err(|error| OllamaError::Json(error.to_string()))?;
     Ok(ContentDigest::sha256_of(&bytes))
 }
 
@@ -352,11 +353,11 @@ pub fn encode_ollama_chat_request_with_options(
     // empty `done_reason: "load"`.
     let has_user = messages
         .iter()
-        .any(|m| m.get("role").and_then(Value::as_str) == Some("user"));
+        .any(|message| message.get("role").and_then(Value::as_str) == Some("user"));
     if !has_user && messages.len() > static_system_prefix_count {
-        for m in messages[static_system_prefix_count..].iter_mut().rev() {
-            if m.get("role").and_then(Value::as_str) == Some("system") {
-                if let Some(obj) = m.as_object_mut() {
+        for message in messages.iter_mut().skip(static_system_prefix_count).rev() {
+            if message.get("role").and_then(Value::as_str) == Some("system") {
+                if let Some(obj) = message.as_object_mut() {
                     obj.insert("role".to_owned(), Value::String("user".to_owned()));
                 }
                 break;
@@ -376,21 +377,23 @@ pub fn encode_ollama_chat_request_with_options(
     if let Some(think) = map_ollama_think(config.reasoning_effort, config.boolean_thinking) {
         root.insert(
             "think".to_owned(),
-            serde_json::to_value(think).map_err(|e| OllamaError::Json(e.to_string()))?,
+            serde_json::to_value(think).map_err(|error| OllamaError::Json(error.to_string()))?,
         );
     }
 
     if !config.options.is_empty() {
         root.insert(
             "options".to_owned(),
-            serde_json::to_value(&config.options).map_err(|e| OllamaError::Json(e.to_string()))?,
+            serde_json::to_value(&config.options)
+                .map_err(|error| OllamaError::Json(error.to_string()))?,
         );
     }
 
     root.insert("stream".to_owned(), Value::Bool(config.stream));
 
     let body = Value::Object(root);
-    let body_bytes = serde_json::to_vec(&body).map_err(|e| OllamaError::Json(e.to_string()))?;
+    let body_bytes =
+        serde_json::to_vec(&body).map_err(|error| OllamaError::Json(error.to_string()))?;
     let next_projection_digest = compute_projection_digest(config, plan)?;
 
     Ok(EncodedOllamaRequest {

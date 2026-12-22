@@ -170,7 +170,7 @@ impl OllamaChatProvider {
                 let host_calls: Vec<_> = msg
                     .content
                     .iter()
-                    .filter_map(|b| match b {
+                    .filter_map(|block| match block {
                         ContentBlock::ToolCall(spec)
                             if spec.execution_owner == ExecutionOwner::Host =>
                         {
@@ -195,11 +195,12 @@ impl OllamaChatProvider {
                 let mut matched = BTreeSet::new();
                 for block in &msg.content {
                     if let ContentBlock::ToolResult(res) = block {
-                        if let Some(&g) = call_logical_to_group.get(&res.logical_call_id) {
-                            matched.insert(g);
+                        if let Some(&matched_idx) = call_logical_to_group.get(&res.logical_call_id)
+                        {
+                            matched.insert(matched_idx);
                         } else if let Some(ref pid) = res.provider_call_id {
-                            if let Some(&g) = call_native_to_group.get(pid.as_str()) {
-                                matched.insert(g);
+                            if let Some(&matched_idx) = call_native_to_group.get(pid.as_str()) {
+                                matched.insert(matched_idx);
                             }
                         }
                     }
@@ -227,17 +228,20 @@ impl OllamaChatProvider {
                 break;
             }
         }
-        if let Some(end_idx) = leading_sys_end {
+        if let (Some(first_msg), Some(end_msg)) = (
+            messages.first(),
+            leading_sys_end.and_then(|end_idx| messages.get(end_idx)),
+        ) {
             protected_spans.push(SpanRange {
-                start_entry: messages[0].entry_id,
-                end_entry: messages[end_idx].entry_id,
+                start_entry: first_msg.entry_id,
+                end_entry: end_msg.entry_id,
             });
         }
 
         let entry_to_index: HashMap<u64, usize> = messages
             .iter()
             .enumerate()
-            .map(|(i, m)| (m.entry_id, i))
+            .map(|(index, msg)| (msg.entry_id, index))
             .collect();
 
         if let Some(last_msg) = messages.last() {
@@ -424,15 +428,16 @@ fn parse_http_error_excerpt(body: &[u8]) -> String {
     truncate_utf8(text.trim(), 512)
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = s[..end].to_owned();
+    // Offset 0 is always a boundary, so the search cannot come up empty.
+    let head = (0..=max_bytes)
+        .rev()
+        .find_map(|end| text.get(..end))
+        .unwrap_or_default();
+    let mut out = head.to_owned();
     out.push_str("...");
     out
 }
