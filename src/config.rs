@@ -2,17 +2,23 @@
 //! epoch fencing, clock abstraction, and checked `LogicalCallId` allocator for
 //! `oms-provider-ollama` (RFC-0001 v5 §4.3, §4.4 Slot 1, R19, B5).
 
-use crate::error::OllamaError;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use oms_contracts::{
     CapabilityEpoch, LeaseEpoch, LogicalCallId, PolicyEpoch, ProviderAccountAffinity,
     RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
 use serde::{Deserialize, Serialize, Serializer};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
+
+use crate::error::OllamaError;
 
 /// Canonical OMS module identifier advertised in `oms-module.toml`.
 pub const PROVIDER_MODULE_ID: &str = "oms/provider-ollama";
@@ -284,11 +290,7 @@ impl OllamaChatConfig {
         self
     }
 
-    pub fn with_custom_header(
-        mut self,
-        name: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Self {
+    pub fn with_custom_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.custom_headers.insert(name.into(), value.into());
         self
     }

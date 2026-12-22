@@ -5,7 +5,7 @@
 //! draft-2020 meta-keywords (`$schema`, `$id`, `$comment`, `$vocabulary`, `$anchor`,
 //! `$dynamicRef`, `$dynamicAnchor`) so modern schemas never trigger Ollama HTTP 400 errors.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 const UNSUPPORTED_META_KEYS: &[&str] = &[
     "$schema",
@@ -106,12 +106,8 @@ fn normalize_object(map: &Map<String, Value>) -> Value {
                         out.insert("type".to_owned(), first_raw.clone());
                     }
                 } else {
-                    type_alternatives = Some(
-                        unique
-                            .into_iter()
-                            .map(|t| json!({ "type": t }))
-                            .collect(),
-                    );
+                    type_alternatives =
+                        Some(unique.into_iter().map(|t| json!({ "type": t })).collect());
                 }
                 continue;
             }

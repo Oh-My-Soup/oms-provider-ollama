@@ -10,17 +10,21 @@
 //! - `options`: `num_ctx`, `temperature`, `num_predict`, `top_p`, `top_k`
 //! - `stream`: `true` (default).
 
-use crate::config::{map_ollama_think, OllamaChatConfig, PROVIDER_MODULE_ID};
-use crate::error::OllamaError;
-use crate::parse::strip_leading_think_tags;
-use crate::schema::sanitize_schema_for_ollama;
+use std::collections::BTreeMap;
+
 use oms_contracts::{
     BlobRef, ContentBlock, ContentDigest, ExecutionOwner, InjectionReceipt, MessageRole,
     PromptRegion, ProviderRequestPlan, ReplayCompatibilityKey, ToolDescriptor, ToolOutcome,
     ToolResultBlock,
 };
-use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use serde_json::{Map, Value, json};
+
+use crate::{
+    config::{OllamaChatConfig, PROVIDER_MODULE_ID, map_ollama_think},
+    error::OllamaError,
+    parse::strip_leading_think_tags,
+    schema::sanitize_schema_for_ollama,
+};
 
 /// Optional resolver for frozen [`InjectionReceipt`] payloads stored outside `messages`.
 pub trait ContributionResolver: Send + Sync {
@@ -379,8 +383,7 @@ pub fn encode_ollama_chat_request_with_options(
     if !config.options.is_empty() {
         root.insert(
             "options".to_owned(),
-            serde_json::to_value(&config.options)
-                .map_err(|e| OllamaError::Json(e.to_string()))?,
+            serde_json::to_value(&config.options).map_err(|e| OllamaError::Json(e.to_string()))?,
         );
     }
 

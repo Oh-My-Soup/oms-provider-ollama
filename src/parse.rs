@@ -14,20 +14,24 @@
 //!   unique positional `ollama-call-<index>` IDs ONLY when Ollama omits `id`, and rejects
 //!   duplicate or empty explicit call IDs fail-closed BEFORE emitting `ToolCallProposed`.
 
-use crate::config::{
-    LogicalCallIdAllocator, ThinkingCallback, DEFAULT_MAX_NDJSON_LINE_BYTES, PROVIDER_MODULE_ID,
-};
-use crate::error::{MalformedCorrelationKind, OllamaError};
+use std::collections::{HashMap, HashSet};
+
 use oms_contracts::{
-    BlobRef, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId, ProviderCallId,
-    ProviderEvent, ProviderFinishReason, ProviderTurnResult, ReplayAttachment,
-    ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
-    PROVIDER_ATTACHMENT_VERSION,
+    BlobRef, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
+    PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
+    ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
+    ToolCallSpec, TurnId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{
+        DEFAULT_MAX_NDJSON_LINE_BYTES, LogicalCallIdAllocator, PROVIDER_MODULE_ID, ThinkingCallback,
+    },
+    error::{MalformedCorrelationKind, OllamaError},
+};
 
 const THINK_OPEN_TAG: &str = "<think>";
 const THINK_CLOSE_TAG: &str = "</think>";
@@ -112,8 +116,9 @@ fn decode_trimmed_line(mut raw: Vec<u8>) -> Result<Option<String>, OllamaError> 
     if raw.last() == Some(&b'\r') {
         raw.pop();
     }
-    let s = String::from_utf8(raw)
-        .map_err(|e| OllamaError::MalformedResponse(format!("invalid UTF-8 in NDJSON line: {e}")))?;
+    let s = String::from_utf8(raw).map_err(|e| {
+        OllamaError::MalformedResponse(format!("invalid UTF-8 in NDJSON line: {e}"))
+    })?;
     if s.trim().is_empty() {
         Ok(None)
     } else {

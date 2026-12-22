@@ -29,23 +29,23 @@ pub mod provider;
 pub mod schema;
 
 pub use config::{
-    map_ollama_think, normalize_base_url, AtomicEpochProvider, Clock, EpochProvider,
-    EpochSnapshot, FixedClock, LogicalCallIdAllocator, OllamaChatConfig, OllamaReasoningEffort,
-    OllamaRuntimeOptions, OllamaThinkValue, StaticEpochProvider, SystemClock, ThinkingCallback,
-    DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV, DEFAULT_MAX_NDJSON_LINE_BYTES,
-    DEFAULT_OLLAMA_CLOUD_BASE_URL, DEFAULT_OLLAMA_LOCAL_BASE_URL, DEFAULT_TIMEOUT_MS,
-    OLLAMA_CHAT_API_FAMILY, PROVIDER_MODULE_ID, PROVIDER_VERSION,
+    AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV,
+    DEFAULT_MAX_NDJSON_LINE_BYTES, DEFAULT_OLLAMA_CLOUD_BASE_URL, DEFAULT_OLLAMA_LOCAL_BASE_URL,
+    DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
+    OLLAMA_CHAT_API_FAMILY, OllamaChatConfig, OllamaReasoningEffort, OllamaRuntimeOptions,
+    OllamaThinkValue, PROVIDER_MODULE_ID, PROVIDER_VERSION, StaticEpochProvider, SystemClock,
+    ThinkingCallback, map_ollama_think, normalize_base_url,
 };
 pub use encode::{
+    ContributionResolver, EncodeOptions, EncodedOllamaRequest, InMemoryContributionResolver,
     compute_projection_digest, effective_model, encode_ollama_chat_request,
     encode_ollama_chat_request_with_options, encode_ollama_tool, encode_tool_outcome,
-    ContributionResolver, EncodeOptions, EncodedOllamaRequest, InMemoryContributionResolver,
 };
 pub use error::{MalformedCorrelationKind, OllamaError};
 pub use parse::{
-    parse_ollama_ndjson_bytes, parse_ollama_ndjson_chunks, strip_leading_think_tags,
     NdjsonLineFramer, OllamaCallCorrelation, OllamaCorrelationPayload, ParseContext,
-    ThinkSplitChunk, ThinkTagStreamSplitter,
+    ThinkSplitChunk, ThinkTagStreamSplitter, parse_ollama_ndjson_bytes, parse_ollama_ndjson_chunks,
+    strip_leading_think_tags,
 };
 pub use provider::OllamaChatProvider;
 pub use schema::sanitize_schema_for_ollama;

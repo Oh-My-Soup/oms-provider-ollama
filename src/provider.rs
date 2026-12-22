@@ -2,16 +2,11 @@
 //! over brokered [`oms_sdk::HttpCredentialBroker`] transport with optional Bearer auth
 //! and strict [`oms_contracts::RedirectPolicy::DenyAll`] (RFC-0001 v5 §4.3, §4.4 Slot 1, R19, B5).
 
-use crate::config::{
-    Clock, EpochProvider, LogicalCallIdAllocator, OllamaChatConfig, StaticEpochProvider,
-    SystemClock, ThinkingCallback, PROVIDER_MODULE_ID,
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::Arc,
 };
-use crate::encode::{
-    encode_ollama_chat_request_with_options, ContributionResolver, EncodeOptions,
-    EncodedOllamaRequest,
-};
-use crate::error::OllamaError;
-use crate::parse::{parse_ollama_ndjson_bytes, ParseContext};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ContentBlock, ExecutionOwner, HttpBrokerRequest, LogicalCallId, MessageRole,
@@ -19,9 +14,20 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{
+        Clock, EpochProvider, LogicalCallIdAllocator, OllamaChatConfig, PROVIDER_MODULE_ID,
+        StaticEpochProvider, SystemClock, ThinkingCallback,
+    },
+    encode::{
+        ContributionResolver, EncodeOptions, EncodedOllamaRequest,
+        encode_ollama_chat_request_with_options,
+    },
+    error::OllamaError,
+    parse::{ParseContext, parse_ollama_ndjson_bytes},
+};
 
 /// Native Ollama `/api/chat` NDJSON provider (OMS v2 Slot 1).
 ///

@@ -1,8 +1,9 @@
 //! Error definitions for `oms-provider-ollama` (RFC-0001 v5 §4.4 Slot 1, R19, B4, B5).
 
+use std::fmt;
+
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_sdk::SdkError;
-use std::fmt;
 use thiserror::Error;
 
 /// Classification of an RFC-0001 B4 malformed native correlation failure for Ollama `tool_calls`.

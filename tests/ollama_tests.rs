@@ -3,32 +3,38 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, CapabilitySpec,
-    ContentBlock, ContentDigest, ContractSlot, MessageRole, ModuleManifest,
-    ModuleTransport, MountMode, NetworkProtocol, ProviderAccountAffinity, ProviderEvent,
-    ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, RunId, SchedulingClass,
-    SecretHandleId, SessionId, SpeculationClass, ToolDescriptor, ToolOutcome, ToolOutput,
-    ToolResultBlock, TrustClass, TurnId,
+    ContentBlock, ContentDigest, ContractSlot, MessageRole, ModuleManifest, ModuleTransport,
+    MountMode, NetworkProtocol, ProviderAccountAffinity, ProviderEvent, ProviderFinishReason,
+    ProviderRequestPlan, RedirectPolicy, RunId, SchedulingClass, SecretHandleId, SessionId,
+    SpeculationClass, ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
 };
 use oms_provider_ollama::{
-    map_ollama_think, normalize_base_url, parse_ollama_ndjson_chunks, sanitize_schema_for_ollama,
     FixedClock, LogicalCallIdAllocator, MalformedCorrelationKind, NdjsonLineFramer,
     OllamaChatConfig, OllamaChatProvider, OllamaError, OllamaReasoningEffort, OllamaThinkValue,
-    ParseContext, PROVIDER_MODULE_ID,
+    PROVIDER_MODULE_ID, ParseContext, map_ollama_think, normalize_base_url,
+    parse_ollama_ndjson_chunks, sanitize_schema_for_ollama,
 };
 use oms_sdk::{Provider, SdkError};
 use oms_security_runtime::{
-    canonical_origin, BrokerSecretEntry, LiveEpochFence, ProtectedSecret,
-    ScopedHttpCredentialBroker, StreamingLiteralRedactor,
+    BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
+    StreamingLiteralRedactor, canonical_origin,
 };
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
 use url::Url;
 
 // ============================================================================
@@ -304,22 +310,44 @@ async fn test_1_live_tokio_ndjson_thinking_tools_usage_and_turn2_replay() {
     assert_eq!(res1.tool_calls.len(), 2);
     assert_eq!(res1.tool_calls[0].tool_name, "read_file");
     assert_eq!(
-        res1.tool_calls[0].provider_call_id.as_ref().map(|id| id.as_str()),
+        res1.tool_calls[0]
+            .provider_call_id
+            .as_ref()
+            .map(|id| id.as_str()),
         Some("ollama-call-0")
     );
-    assert_eq!(res1.tool_calls[0].arguments_json, json!({"path": "Cargo.toml"}));
+    assert_eq!(
+        res1.tool_calls[0].arguments_json,
+        json!({"path": "Cargo.toml"})
+    );
     assert_eq!(res1.tool_calls[1].tool_name, "list_dir");
     assert_eq!(
-        res1.tool_calls[1].provider_call_id.as_ref().map(|id| id.as_str()),
+        res1.tool_calls[1]
+            .provider_call_id
+            .as_ref()
+            .map(|id| id.as_str()),
         Some("ollama-call-1")
     );
     assert_eq!(res1.tool_calls[1].arguments_json, json!({"dir": "src"}));
-    assert_ne!(res1.tool_calls[0].logical_call_id, res1.tool_calls[1].logical_call_id);
-    assert!(events1.iter().any(|e| matches!(e, ProviderEvent::UsageUpdate(_))));
+    assert_ne!(
+        res1.tool_calls[0].logical_call_id,
+        res1.tool_calls[1].logical_call_id
+    );
+    assert!(
+        events1
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::UsageUpdate(_)))
+    );
 
     // Execute Turn 2 replaying assistant turn + role: "tool" results!
     let mut turn2_msgs = turn1_msgs;
-    turn2_msgs.push(mk_msg(2, Some(1), 1, MessageRole::Assistant, res1.assistant_content.clone()));
+    turn2_msgs.push(mk_msg(
+        2,
+        Some(1),
+        1,
+        MessageRole::Assistant,
+        res1.assistant_content.clone(),
+    ));
     turn2_msgs.push(mk_msg(
         3,
         Some(2),
@@ -341,14 +369,18 @@ async fn test_1_live_tokio_ndjson_thinking_tools_usage_and_turn2_replay() {
                 provider_item_id: None,
                 tool_name: "list_dir".to_owned(),
                 outcome: ToolOutcome::Completed {
-                    output: ToolOutput::text("config.rs, encode.rs, error.rs, lib.rs, parse.rs, provider.rs"),
+                    output: ToolOutput::text(
+                        "config.rs, encode.rs, error.rs, lib.rs, parse.rs, provider.rs",
+                    ),
                 },
             }),
         ],
     ));
 
     let plan2 = mk_plan(2, "qwen3:32b", turn2_msgs, tools);
-    let constraints = Provider::projection_constraints(&provider, &plan2).await.unwrap();
+    let constraints = Provider::projection_constraints(&provider, &plan2)
+        .await
+        .unwrap();
     assert_eq!(constraints.atomic_exchange_groups, vec![vec![2, 3]]);
 
     let (tx2, rx2) = mpsc::channel(64);
@@ -387,7 +419,10 @@ async fn test_1_live_tokio_ndjson_thinking_tools_usage_and_turn2_replay() {
     assert_eq!(msgs2[0]["role"], "system");
     assert_eq!(msgs2[1]["role"], "user");
     assert_eq!(msgs2[2]["role"], "assistant");
-    assert_eq!(msgs2[2]["thinking"], "Step 1: check files. Step 2: invoke tools.");
+    assert_eq!(
+        msgs2[2]["thinking"],
+        "Step 1: check files. Step 2: invoke tools."
+    );
     assert_eq!(msgs2[2]["tool_calls"].as_array().unwrap().len(), 2);
     assert_eq!(msgs2[3]["role"], "tool");
     assert_eq!(msgs2[3]["tool_name"], "read_file");
@@ -481,7 +516,10 @@ async fn test_2_inline_think_tag_fallback_splitter_and_callback() {
 fn test_3_normalize_base_url_map_ollama_think_and_sanitize_schema() {
     // normalize_base_url
     assert_eq!(normalize_base_url(None), "http://127.0.0.1:11434/api/chat");
-    assert_eq!(normalize_base_url(Some("   ")), "http://127.0.0.1:11434/api/chat");
+    assert_eq!(
+        normalize_base_url(Some("   ")),
+        "http://127.0.0.1:11434/api/chat"
+    );
     assert_eq!(
         normalize_base_url(Some("http://127.0.0.1:11434/")),
         "http://127.0.0.1:11434/api/chat"
@@ -574,7 +612,11 @@ fn test_3_normalize_base_url_map_ollama_think_and_sanitize_schema() {
     );
     assert!(sanitized["properties"]["open_list"]["items"]["anyOf"].is_array());
     assert!(sanitized["properties"]["closed_not"]["not"]["not"]["anyOf"].is_array());
-    assert!(sanitized["properties"]["nested"]["additionalProperties"].get("$schema").is_none());
+    assert!(
+        sanitized["properties"]["nested"]["additionalProperties"]
+            .get("$schema")
+            .is_none()
+    );
     assert_eq!(
         sanitized["properties"]["nested"]["additionalProperties"]["type"],
         "boolean"
@@ -675,9 +717,10 @@ async fn test_4_top_level_error_and_b4_duplicate_call_ids_and_malformed_args() {
         }
         other => panic!("expected MalformedNativeCorrelation(DuplicateCallId), got {other:?}"),
     }
-    assert!(!ev_dup
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!ev_dup.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     // 4C: Empty explicit call ID fails closed (B4)
     let (tx_empty, rx_empty) = mpsc::channel(32);
@@ -693,9 +736,10 @@ async fn test_4_top_level_error_and_b4_duplicate_call_ids_and_malformed_args() {
             ..
         }
     ));
-    assert!(!ev_empty
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!ev_empty.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     // 4D: Malformed stringified JSON arguments fail closed
     let (tx_bad, rx_bad) = mpsc::channel(32);
@@ -705,9 +749,10 @@ async fn test_4_top_level_error_and_b4_duplicate_call_ids_and_malformed_args() {
         .expect_err("malformed tool arguments must fail closed");
     let ev_bad = drain_events(rx_bad).await;
     assert!(matches!(err_bad, OllamaError::MalformedResponse(_)));
-    assert!(!ev_bad
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!ev_bad.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     server_task.await.unwrap();
 }
@@ -823,7 +868,10 @@ async fn test_5_b5_cross_origin_302_redirect_rejected_and_brokered_bearer_auth()
         .stream_turn_typed(plan.clone(), tx1)
         .await
         .expect_err("HTTP 302 MUST fail closed");
-    assert!(matches!(err, OllamaError::Broker(SdkError::CapabilityDenied(_))));
+    assert!(matches!(
+        err,
+        OllamaError::Broker(SdkError::CapabilityDenied(_))
+    ));
     assert!(!format!("{err:?} {err}").contains(raw_bearer));
     assert_eq!(
         canary_hits.load(Ordering::SeqCst),
@@ -897,12 +945,16 @@ async fn test_6_utf8_multibyte_emoji_cjk_1byte_splits_and_line_cap() {
         .expect("1-byte split multi-byte UTF-8 NDJSON must parse cleanly");
     drop(tx);
     let events = drain_events(rx).await;
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::TextDelta { delta } if delta == content_utf8)));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ReasoningDelta { delta } if delta == thinking_utf8)));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::TextDelta { delta } if delta == content_utf8))
+    );
+    assert!(
+        events.iter().any(
+            |e| matches!(e, ProviderEvent::ReasoningDelta { delta } if delta == thinking_utf8)
+        )
+    );
 
     assert_eq!(
         result.assistant_content,
@@ -942,9 +994,24 @@ fn test_7_oms_module_toml_contract_validation() {
 
     let iface = &manifest.interfaces[0];
     assert_eq!(iface.slot, ContractSlot::Provider);
-    assert!(iface.negotiated_features.iter().any(|f| f == "streaming_ndjson"));
-    assert!(iface.negotiated_features.iter().any(|f| f == "schema_sanitization"));
-    assert!(iface.negotiated_features.iter().any(|f| f == "brokered_optional_bearer"));
+    assert!(
+        iface
+            .negotiated_features
+            .iter()
+            .any(|f| f == "streaming_ndjson")
+    );
+    assert!(
+        iface
+            .negotiated_features
+            .iter()
+            .any(|f| f == "schema_sanitization")
+    );
+    assert!(
+        iface
+            .negotiated_features
+            .iter()
+            .any(|f| f == "brokered_optional_bearer")
+    );
 
     assert!(iface.capabilities.iter().any(|cap| matches!(
         cap,
