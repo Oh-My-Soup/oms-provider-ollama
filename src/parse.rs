@@ -355,10 +355,7 @@ impl OllamaStreamState {
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
 
-            // Match upstream ollama.ts:
-            // `prompt_eval_cached_count` -> `cached_input_tokens`
-            // `prompt_eval_count - cached` -> `input_tokens`
-            // `eval_count` -> `output_tokens`
+            // `prompt_eval_count` includes the cached tokens, and so does `input_tokens`.
             let prompt_total = obj
                 .get("prompt_eval_count")
                 .and_then(Value::as_u64)
@@ -368,8 +365,8 @@ impl OllamaStreamState {
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
             let eval = obj.get("eval_count").and_then(Value::as_u64).unwrap_or(0);
-            self.usage.cached_input_tokens = cached;
-            self.usage.input_tokens = prompt_total.saturating_sub(cached);
+            self.usage.cached_input_tokens = cached.min(prompt_total);
+            self.usage.input_tokens = prompt_total;
             self.usage.output_tokens = eval;
             send_event(event_tx, ProviderEvent::UsageUpdate(self.usage)).await?;
         }

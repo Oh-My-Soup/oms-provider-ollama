@@ -305,7 +305,8 @@ async fn test_1_live_tokio_ndjson_thinking_tools_usage_and_turn2_replay() {
 
     assert_eq!(res1.finish_reason, ProviderFinishReason::ToolCalls);
     assert_eq!(res1.usage.cached_input_tokens, 40);
-    assert_eq!(res1.usage.input_tokens, 110); // 150 total - 40 cached
+    // The cached tokens are a part of the input tokens.
+    assert_eq!(res1.usage.input_tokens, 150);
     assert_eq!(res1.usage.output_tokens, 35);
     assert_eq!(
         cb_thinking.lock().unwrap().as_str(),
