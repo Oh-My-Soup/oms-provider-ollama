@@ -27,6 +27,7 @@ use crate::{
     },
     error::OllamaError,
     parse::{ParseContext, parse_ollama_ndjson_bytes},
+    scrub::{scrub_error_message, scrub_raw_body_excerpt},
 };
 
 /// Native Ollama `/api/chat` NDJSON provider (OMS v2 Slot 1).
@@ -419,25 +420,13 @@ fn estimate_input_tokens(plan: &ProviderRequestPlan) -> u64 {
 }
 
 fn parse_http_error_excerpt(body: &[u8]) -> String {
-    if let Ok(val) = serde_json::from_slice::<Value>(body) {
-        if let Some(err) = val.get("error").and_then(Value::as_str) {
-            return truncate_utf8(err, 512);
+    const MAX_JSON_ERROR_BYTES: usize = 256 * 1024;
+    if body.len() <= MAX_JSON_ERROR_BYTES {
+        if let Ok(val) = serde_json::from_slice::<Value>(body) {
+            if let Some(err) = val.get("error").and_then(Value::as_str) {
+                return scrub_error_message(err);
+            }
         }
     }
-    let text = String::from_utf8_lossy(body);
-    truncate_utf8(text.trim(), 512)
-}
-
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    // Offset 0 is always a boundary, so the search cannot come up empty.
-    let head = (0..=max_bytes)
-        .rev()
-        .find_map(|end| text.get(..end))
-        .unwrap_or_default();
-    let mut out = head.to_owned();
-    out.push_str("...");
-    out
+    scrub_raw_body_excerpt(body)
 }

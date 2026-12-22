@@ -31,6 +31,7 @@ use crate::{
         DEFAULT_MAX_NDJSON_LINE_BYTES, LogicalCallIdAllocator, PROVIDER_MODULE_ID, ThinkingCallback,
     },
     error::{MalformedCorrelationKind, OllamaError},
+    scrub::{scrub_error_label, scrub_error_message},
 };
 
 const THINK_OPEN_TAG: &str = "<think>";
@@ -413,9 +414,10 @@ impl OllamaStreamState {
 
         // Top-level Ollama error record (e.g. `{"error": "model not found"}`).
         if let Some(err_val) = obj.get("error") {
-            let msg = err_val
-                .as_str()
-                .map_or_else(|| err_val.to_string(), ToOwned::to_owned);
+            let msg = err_val.as_str().map_or_else(
+                || scrub_error_message(&err_val.to_string()),
+                scrub_error_message,
+            );
             if !msg.is_empty() {
                 return Err(OllamaError::ProviderStreamError { message: msg });
             }
@@ -567,7 +569,7 @@ impl OllamaStreamState {
                         native_call_id: None,
                         detail: format!(
                             "Ollama tool_call `{}` at index {idx} carried an empty explicit id",
-                            pending.name
+                            scrub_error_label(&pending.name)
                         ),
                     });
                 }
@@ -577,7 +579,8 @@ impl OllamaStreamState {
                         logical_call_ids: vec![first_logical, logical_call_id],
                         native_call_id: Some(raw_id.clone()),
                         detail: format!(
-                            "Ollama tool_calls batch contained duplicate explicit call id `{raw_id}`"
+                            "Ollama tool_calls batch contained duplicate explicit call id `{}`",
+                            scrub_error_label(&raw_id)
                         ),
                     });
                 }
@@ -718,7 +721,8 @@ fn parse_wire_tool_call(call: &Value) -> Result<PendingToolCall, OllamaError> {
         Some(Value::String(id)) => Some(id.clone()),
         Some(other) => {
             return Err(OllamaError::MalformedResponse(format!(
-                "Ollama tool_calls[].id must be a string, got {other}"
+                "Ollama tool_calls[].id must be a string, got {}",
+                scrub_error_label(&other.to_string())
             )));
         }
     };
@@ -750,12 +754,14 @@ fn parse_wire_tool_call(call: &Value) -> Result<PendingToolCall, OllamaError> {
             } else {
                 let parsed: Value = serde_json::from_str(raw_str).map_err(|error| {
                     OllamaError::MalformedResponse(format!(
-                        "malformed stringified JSON in tool_call `{name}` arguments: {error}"
+                        "malformed stringified JSON in tool_call `{}` arguments: {error}",
+                        scrub_error_label(&name)
                     ))
                 })?;
                 if !parsed.is_object() {
                     return Err(OllamaError::MalformedResponse(format!(
-                        "stringified tool_call `{name}` arguments must decode to a JSON object"
+                        "stringified tool_call `{}` arguments must decode to a JSON object",
+                        scrub_error_label(&name)
                     )));
                 }
                 (parsed, raw_str.clone())
@@ -763,7 +769,9 @@ fn parse_wire_tool_call(call: &Value) -> Result<PendingToolCall, OllamaError> {
         }
         Some(other) => {
             return Err(OllamaError::MalformedResponse(format!(
-                "tool_call `{name}` arguments must be a JSON object or JSON object string, got {other}"
+                "tool_call `{}` arguments must be a JSON object or JSON object string, got {}",
+                scrub_error_label(&name),
+                scrub_error_label(&other.to_string())
             )));
         }
     };

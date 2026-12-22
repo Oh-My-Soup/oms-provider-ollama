@@ -27,6 +27,7 @@ pub mod error;
 pub mod parse;
 pub mod provider;
 pub mod schema;
+mod scrub;
 
 pub use config::{
     AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV,

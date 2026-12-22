@@ -760,6 +760,125 @@ async fn test_4_top_level_error_and_b4_duplicate_call_ids_and_malformed_args() {
     server_task.await.unwrap();
 }
 
+/// Run one turn against a server that answers with `status_line` and `body`, and return its error.
+async fn turn_error(status_line: &str, body: &str) -> OllamaError {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut socket).await;
+        socket.write_all(resp.as_bytes()).await.unwrap();
+        let _ = socket.shutdown().await;
+    });
+
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let cfg = OllamaChatConfig::new(
+        Some(&base_url),
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-scrub").unwrap(),
+    );
+    let provider = OllamaChatProvider::new(cfg, broker).unwrap();
+    let plan = mk_plan(
+        1,
+        "qwen3:32b",
+        vec![mk_msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "run".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+    let (tx, _rx) = mpsc::channel(16);
+    let err = provider
+        .stream_turn_typed(plan, tx)
+        .await
+        .expect_err("the turn must fail");
+    server_task.await.unwrap();
+    err
+}
+
+#[tokio::test]
+async fn test_4b_upstream_error_text_is_scrubbed_and_bounded() {
+    // JSON error message.
+    let err = turn_error(
+        "401 Unauthorized",
+        "{\"error\":\"Incorrect API key provided: sk-supersecret987. Check it.\"}",
+    )
+    .await;
+    assert_eq!(
+        err,
+        OllamaError::HttpStatus {
+            status: 401,
+            body_excerpt: "Incorrect API key provided: [REDACTED]. Check it.".to_owned(),
+        }
+    );
+
+    // Raw body.
+    let err = turn_error(
+        "403 Forbidden",
+        "rejected Authorization: Bearer opaque_tok_1, x-api-key: opaque_tok_2, api_key=opaque_tok_3&mode=fast",
+    )
+    .await;
+    assert_eq!(
+        err,
+        OllamaError::HttpStatus {
+            status: 403,
+            body_excerpt: "rejected Authorization: Bearer [REDACTED], x-api-key: [REDACTED], api_key=[REDACTED]&mode=fast"
+                .to_owned(),
+        }
+    );
+
+    // A key across the 512-byte limit, with and without a recognizable pattern. No part may remain.
+    let pad = "x ".repeat(250);
+    for key in [
+        "sk-crossing-the-limit-secret",
+        "opaquecrossingthelimitsecretvalue",
+    ] {
+        let body = json!({ "error": format!("{pad}{key} tail") }).to_string();
+        let err = turn_error("401 Unauthorized", &body).await;
+        let OllamaError::HttpStatus { body_excerpt, .. } = err else {
+            panic!("expected HttpStatus, got {err:?}");
+        };
+        assert!(!body_excerpt.contains("sk-"), "{body_excerpt}");
+        assert!(!body_excerpt.contains("opaque"), "{body_excerpt}");
+        assert!(body_excerpt.ends_with("..."), "{body_excerpt}");
+        assert!(body_excerpt.len() <= 515);
+    }
+
+    // In-band errors, as a string and as an object.
+    let long_tail = "y ".repeat(600);
+    for error in [
+        json!(format!("bad key sk-inband-secret {long_tail}")),
+        json!({ "message": format!("bad key sk-inband-secret {long_tail}") }),
+    ] {
+        let err = turn_error("200 OK", &format!("{}\n", json!({ "error": error }))).await;
+        let OllamaError::ProviderStreamError { message } = err else {
+            panic!("expected ProviderStreamError, got {err:?}");
+        };
+        assert!(message.contains("bad key [REDACTED]"), "{message}");
+        assert!(message.len() <= 515);
+    }
+
+    // A malformed record echoed into the error.
+    let record = json!({
+        "message": { "role": "assistant", "tool_calls": [
+            { "function": { "name": "read_file", "arguments": ["Bearer echoed_tok"] } }
+        ]},
+        "done": true
+    });
+    let err = turn_error("200 OK", &format!("{record}\n")).await;
+    assert!(matches!(err, OllamaError::MalformedResponse(_)));
+    assert!(!err.to_string().contains("echoed_tok"), "{err}");
+}
+
 // ============================================================================
 // TEST 5 (B5): Cross-Origin HTTP 302 Redirect Rejected Fail-Closed & Brokered Bearer Auth
 // ============================================================================
