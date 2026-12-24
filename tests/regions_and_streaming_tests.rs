@@ -19,6 +19,7 @@ use oms_contracts::{
 use oms_provider_ollama::{
     EncodeOptions, FixedClock, OllamaChatConfig, OllamaChatProvider, OllamaCorrelationPayload,
     OllamaError, encode_ollama_chat_request, encode_ollama_chat_request_with_options, model_family,
+    normalize_base_url,
 };
 use oms_provider_support::{InMemoryReplayPayloadStore, ReplayPayloadStore};
 use oms_sdk::{
@@ -477,4 +478,164 @@ fn an_endpoint_error_does_not_show_the_endpoint() {
     let message = config.validate().unwrap_err().to_string();
     assert!(message.contains("invalid Ollama endpoint_url"), "{message}");
     assert!(!message.contains("hunter"), "{message}");
+}
+
+#[test]
+fn hostless_scheme_urls_are_not_rewritten_into_api_host_and_fail_validation() {
+    let affinity = ProviderAccountAffinity::new("account").unwrap();
+
+    // Positive controls: valid hosts (including a literal `api` hostname) normalize and validate.
+    for (raw, expected) in [
+        ("https://api", "https://api/api/chat"),
+        (
+            "https://ollama.example.com/proxy/api/",
+            "https://ollama.example.com/proxy/api/chat",
+        ),
+        (
+            "http://[::1]:11434/api/chat/",
+            "http://[::1]:11434/api/chat",
+        ),
+    ] {
+        assert_eq!(normalize_base_url(Some(raw)), expected, "{raw}");
+        let cfg = OllamaChatConfig::new(Some(raw), "qwen3:32b", affinity.clone());
+        assert_eq!(cfg.endpoint_url, expected, "{raw}");
+        cfg.validate().expect("valid base URL must pass validation");
+    }
+
+    // Hostless or malformed authority URLs must stay unmodified and fail validation.
+    for raw in [
+        "https://",
+        "http://",
+        "https:///",
+        "https:///api",
+        "https:///api/",
+        "https:///api/chat",
+        "https:/api",
+        "https:/api/chat",
+        "https:ollama.example.com",
+        "https://\\api",
+        "https://ollama.example.com\\api",
+    ] {
+        assert_eq!(
+            normalize_base_url(Some(raw)),
+            raw,
+            "malformed base URL must not be rewritten: {raw}"
+        );
+        let cfg = OllamaChatConfig::new(Some(raw), "qwen3:32b", affinity.clone());
+        let err = cfg
+            .validate()
+            .expect_err(&format!("malformed base URL must fail validation: {raw}"));
+        assert!(
+            matches!(err, OllamaError::InvalidConfig(_)),
+            "expected InvalidConfig for {raw}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn query_and_fragment_base_urls_are_not_corrupted_and_fail_validation() {
+    let affinity = ProviderAccountAffinity::new("account").unwrap();
+
+    // Positive control: the same origin without query or fragment succeeds.
+    let valid = OllamaChatConfig::new(
+        Some("https://ollama.example.com"),
+        "qwen3:32b",
+        affinity.clone(),
+    );
+    assert_eq!(valid.endpoint_url, "https://ollama.example.com/api/chat");
+    valid.validate().unwrap();
+
+    for raw in [
+        "https://ollama.example.com?tenant=1",
+        "https://ollama.example.com?api_key=sk-secret-query-token",
+        "https://ollama.example.com/api?tenant=1",
+        "https://ollama.example.com/api/chat?tenant=1",
+        "https://ollama.example.com?",
+        "https://ollama.example.com#frag",
+        "https://ollama.example.com/api/chat#secret-frag",
+        "https://ollama.example.com#",
+    ] {
+        assert_eq!(
+            normalize_base_url(Some(raw)),
+            raw,
+            "query/fragment URL must not have /api/chat appended into query or fragment: {raw}"
+        );
+        let cfg = OllamaChatConfig::new(Some(raw), "qwen3:32b", affinity.clone());
+        let err = cfg
+            .validate()
+            .expect_err(&format!("query/fragment URL must fail validation: {raw}"));
+        let message = err.to_string();
+        assert!(
+            message.contains("query") || message.contains("fragment"),
+            "unexpected error for {raw}: {message}"
+        );
+        assert!(!message.contains("sk-secret-query-token"), "{message}");
+        assert!(!message.contains("secret-frag"), "{message}");
+        assert!(!message.contains("tenant=1"), "{message}");
+    }
+}
+
+#[test]
+fn validation_requires_api_chat_endpoint_path_and_rejects_userinfo_and_traversal() {
+    let affinity = ProviderAccountAffinity::new("account").unwrap();
+
+    // Positive control: valid `/api/chat` endpoints pass validation.
+    for valid_endpoint in [
+        "https://ollama.example.com/api/chat",
+        "https://ollama.example.com/proxy/api/chat",
+    ] {
+        let mut cfg = OllamaChatConfig::new(None, "qwen3:32b", affinity.clone());
+        cfg.endpoint_url = valid_endpoint.to_owned();
+        cfg.validate().unwrap();
+    }
+
+    // Direct endpoints that do not end with `/api/chat` must fail validation.
+    for bad_path in [
+        "https://api/chat",
+        "https://ollama.example.com",
+        "https://ollama.example.com/",
+        "https://ollama.example.com/api",
+        "https://ollama.example.com/api/chat/",
+        "https://ollama.example.com/myapi/chat",
+    ] {
+        let mut cfg = OllamaChatConfig::new(None, "qwen3:32b", affinity.clone());
+        cfg.endpoint_url = bad_path.to_owned();
+        let err = cfg.validate().expect_err(&format!(
+            "non-/api/chat path must fail validation: {bad_path}"
+        ));
+        assert!(
+            err.to_string().contains("/api/chat"),
+            "unexpected error for {bad_path}: {err}"
+        );
+    }
+
+    // Empty and non-empty embedded userinfo must be rejected without leaking secrets.
+    for raw in [
+        "https://@ollama.example.com",
+        "https://user:secret-password@ollama.example.com",
+    ] {
+        assert_eq!(normalize_base_url(Some(raw)), raw, "{raw}");
+        let cfg = OllamaChatConfig::new(Some(raw), "qwen3:32b", affinity.clone());
+        let message = cfg.validate().unwrap_err().to_string();
+        assert!(message.contains("userinfo"), "{message}");
+        assert!(!message.contains("secret-password"), "{message}");
+    }
+
+    // Literal and percent-encoded path traversal segments must be rejected.
+    for raw in [
+        "https://ollama.example.com/prefix/../api",
+        "https://ollama.example.com/%2e%2e/api",
+        "https://ollama.example.com/%2f/api",
+        "https://ollama.example.com/%5c/api",
+    ] {
+        assert_eq!(normalize_base_url(Some(raw)), raw, "{raw}");
+        let cfg = OllamaChatConfig::new(Some(raw), "qwen3:32b", affinity.clone());
+        let err = cfg
+            .validate()
+            .expect_err(&format!("path traversal must fail validation: {raw}"));
+        assert!(
+            matches!(err, OllamaError::InvalidConfig(_)),
+            "expected InvalidConfig for {raw}, got {err:?}"
+        );
+    }
 }
