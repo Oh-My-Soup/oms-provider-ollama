@@ -199,6 +199,37 @@ where
     parser.finish().await
 }
 
+/// Finalized stream attempt result prior to emitting deferred terminal events.
+pub(crate) struct ParsedTurnOutcome {
+    pub(crate) result: ProviderTurnResult,
+    pub(crate) emitted_any_delta: bool,
+    pub(crate) committed: bool,
+}
+
+impl ParsedTurnOutcome {
+    /// Emit deferred lifecycle events (`RequestAcknowledged`, `UsageUpdate`, `Completed`)
+    /// once the retry loop decides to accept this turn result.
+    pub(crate) async fn commit(
+        self,
+        acknowledged_at_unix_ms: u64,
+        event_tx: &mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, OllamaError> {
+        if !self.committed {
+            send_event(
+                event_tx,
+                ProviderEvent::RequestAcknowledged {
+                    response_id: None,
+                    acknowledged_at_unix_ms,
+                },
+            )
+            .await?;
+            send_event(event_tx, ProviderEvent::UsageUpdate(self.result.usage)).await?;
+            send_event(event_tx, ProviderEvent::Completed(self.result.clone())).await?;
+        }
+        Ok(self.result)
+    }
+}
+
 /// Parser of an NDJSON stream that sends the events of each line as soon as it is complete.
 pub(crate) struct OllamaNdjsonParser<'a> {
     ctx: &'a ParseContext,
@@ -229,6 +260,11 @@ impl<'a> OllamaNdjsonParser<'a> {
         }
     }
 
+    /// Whether any observable assistant output delta has already been emitted downstream (`R9`, `R13`).
+    pub(crate) const fn emitted_any_delta(&self) -> bool {
+        self.state.emitted_any_delta
+    }
+
     /// Read the next bytes.
     pub(crate) async fn push(&mut self, chunk: &[u8]) -> Result<(), OllamaError> {
         for line in self.framer.push(chunk)? {
@@ -237,8 +273,9 @@ impl<'a> OllamaNdjsonParser<'a> {
         Ok(())
     }
 
-    /// End the stream and return the turn.
-    pub(crate) async fn finish(mut self) -> Result<ProviderTurnResult, OllamaError> {
+    /// End the stream and return the finalized turn outcome (deferring terminal events for empty
+    /// completions so the retry loop can safely retry without duplicating events).
+    pub(crate) async fn finish_outcome(mut self) -> Result<ParsedTurnOutcome, OllamaError> {
         if let Some(trailing) = self.framer.finish()? {
             self.handle_line(&trailing).await?;
         }
@@ -253,6 +290,14 @@ impl<'a> OllamaNdjsonParser<'a> {
             .await
     }
 
+    /// End the stream, commit any deferred terminal events, and return the turn.
+    pub(crate) async fn finish(self) -> Result<ProviderTurnResult, OllamaError> {
+        let now_unix_ms = self.ctx.now_unix_ms;
+        let event_tx = self.event_tx;
+        let outcome = self.finish_outcome().await?;
+        outcome.commit(now_unix_ms, event_tx).await
+    }
+
     async fn handle_line(&mut self, line: &str) -> Result<(), OllamaError> {
         self.state
             .handle_line(line, self.ctx, self.thinking_callback, self.event_tx)
@@ -263,6 +308,7 @@ impl<'a> OllamaNdjsonParser<'a> {
 #[derive(Default)]
 struct OllamaStreamState {
     acknowledged: bool,
+    emitted_any_delta: bool,
     saw_done: bool,
     done_reason: Option<String>,
     thinking_buf: String,
@@ -273,6 +319,25 @@ struct OllamaStreamState {
 }
 
 impl OllamaStreamState {
+    async fn ensure_acknowledged(
+        &mut self,
+        ctx: &ParseContext,
+        event_tx: &mpsc::Sender<ProviderEvent>,
+    ) -> Result<(), OllamaError> {
+        if !self.acknowledged {
+            self.acknowledged = true;
+            send_event(
+                event_tx,
+                ProviderEvent::RequestAcknowledged {
+                    response_id: None,
+                    acknowledged_at_unix_ms: ctx.now_unix_ms,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn handle_line(
         &mut self,
         line: &str,
@@ -300,21 +365,10 @@ impl OllamaStreamState {
             }
         }
 
-        if !self.acknowledged {
-            self.acknowledged = true;
-            send_event(
-                event_tx,
-                ProviderEvent::RequestAcknowledged {
-                    response_id: None,
-                    acknowledged_at_unix_ms: ctx.now_unix_ms,
-                },
-            )
-            .await?;
-        }
-
         if let Some(message) = obj.get("message").and_then(Value::as_object) {
             if let Some(thinking) = message.get("thinking").and_then(Value::as_str) {
                 if !thinking.is_empty() {
+                    self.ensure_acknowledged(ctx, event_tx).await?;
                     self.emit_thinking(thinking, thinking_callback, event_tx)
                         .await?;
                 }
@@ -324,11 +378,14 @@ impl OllamaStreamState {
                 if !content.is_empty() {
                     let split = self.think_splitter.push(content);
                     if !split.thinking_delta.is_empty() {
+                        self.ensure_acknowledged(ctx, event_tx).await?;
                         self.emit_thinking(&split.thinking_delta, thinking_callback, event_tx)
                             .await?;
                     }
                     if !split.text_delta.is_empty() {
+                        self.ensure_acknowledged(ctx, event_tx).await?;
                         self.text_buf.push_str(&split.text_delta);
+                        self.emitted_any_delta = true;
                         send_event(
                             event_tx,
                             ProviderEvent::TextDelta {
@@ -368,7 +425,6 @@ impl OllamaStreamState {
             self.usage.cached_input_tokens = cached.min(prompt_total);
             self.usage.input_tokens = prompt_total;
             self.usage.output_tokens = eval;
-            send_event(event_tx, ProviderEvent::UsageUpdate(self.usage)).await?;
         }
 
         Ok(())
@@ -381,6 +437,7 @@ impl OllamaStreamState {
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<(), OllamaError> {
         self.thinking_buf.push_str(delta);
+        self.emitted_any_delta = true;
         if let Some(cb) = thinking_callback {
             cb(delta);
         }
@@ -400,7 +457,7 @@ impl OllamaStreamState {
         thinking_callback: Option<&ThinkingCallback>,
         event_tx: &mpsc::Sender<ProviderEvent>,
         replay_store: Option<&dyn ReplayPayloadStore>,
-    ) -> Result<ProviderTurnResult, OllamaError> {
+    ) -> Result<ParsedTurnOutcome, OllamaError> {
         if !self.saw_done {
             return Err(OllamaError::MalformedResponse(
                 "Ollama stream ended before the `done` record, so the reply is incomplete"
@@ -411,11 +468,14 @@ impl OllamaStreamState {
         // Flush any held-back bytes from the inline `<think>` splitter.
         let tail = self.think_splitter.finish();
         if !tail.thinking_delta.is_empty() {
+            self.ensure_acknowledged(ctx, event_tx).await?;
             self.emit_thinking(&tail.thinking_delta, thinking_callback, event_tx)
                 .await?;
         }
         if !tail.text_delta.is_empty() {
+            self.ensure_acknowledged(ctx, event_tx).await?;
             self.text_buf.push_str(&tail.text_delta);
+            self.emitted_any_delta = true;
             send_event(
                 event_tx,
                 ProviderEvent::TextDelta {
@@ -430,7 +490,10 @@ impl OllamaStreamState {
         let mut validated_calls: Vec<(ToolCallSpec, String)> =
             Vec::with_capacity(self.pending_tool_calls.len());
 
-        for (idx, pending) in self.pending_tool_calls.into_iter().enumerate() {
+        for (idx, pending) in std::mem::take(&mut self.pending_tool_calls)
+            .into_iter()
+            .enumerate()
+        {
             let logical_call_id = call_ids.allocate()?;
 
             if pending.name.trim().is_empty() {
@@ -494,6 +557,35 @@ impl OllamaStreamState {
             });
         }
 
+        let finish_reason =
+            map_done_reason(self.done_reason.as_deref(), !validated_calls.is_empty());
+
+        // Defer lifecycle events for completely empty completions so the pre-delta retry loop
+        // can discard and retry without sending duplicate `Completed` / `UsageUpdate` events.
+        if !self.emitted_any_delta
+            && validated_calls.is_empty()
+            && self.thinking_buf.is_empty()
+            && self.text_buf.is_empty()
+        {
+            let result = ProviderTurnResult {
+                response_id: None,
+                assistant_content: Vec::new(),
+                tool_calls: Vec::new(),
+                finish_reason,
+                usage: self.usage,
+                replay_attachments: Vec::new(),
+                continuation: None,
+            };
+            return Ok(ParsedTurnOutcome {
+                result,
+                emitted_any_delta: false,
+                committed: false,
+            });
+        }
+
+        self.ensure_acknowledged(ctx, event_tx).await?;
+        send_event(event_tx, ProviderEvent::UsageUpdate(self.usage)).await?;
+
         // Phase 2: Build canonical assistant_content and emit ToolCallProposed events.
         let mut assistant_content = Vec::new();
         if !self.thinking_buf.is_empty() {
@@ -518,6 +610,7 @@ impl OllamaStreamState {
                 tool_name: spec.tool_name.clone(),
             });
             assistant_content.push(ContentBlock::ToolCall(spec.clone()));
+            self.emitted_any_delta = true;
             send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
             send_event(
                 event_tx,
@@ -560,8 +653,6 @@ impl OllamaStreamState {
             replay_attachments.push(attachment);
         }
 
-        let finish_reason = map_done_reason(self.done_reason.as_deref(), !tool_calls.is_empty());
-
         let result = ProviderTurnResult {
             response_id: None,
             assistant_content,
@@ -572,7 +663,11 @@ impl OllamaStreamState {
             continuation: None,
         };
         send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
-        Ok(result)
+        Ok(ParsedTurnOutcome {
+            result,
+            emitted_any_delta: self.emitted_any_delta,
+            committed: true,
+        })
     }
 }
 

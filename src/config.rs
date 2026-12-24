@@ -4,9 +4,9 @@
 use std::{cell::Cell, collections::BTreeMap};
 
 use oms_contracts::{
-    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+    CacheRetention, ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
-pub use oms_provider_support::{LogicalCallIdAllocator, ThinkingCallback};
+pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy, ThinkingCallback};
 pub use oms_sdk::{
     AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
     SystemClock,
@@ -218,6 +218,16 @@ pub const fn map_ollama_think(
     }
 }
 
+/// Map a canonical [`CacheRetention`] hint onto Ollama's top-level `"keep_alive"` duration
+/// (`Default` -> omitted, `Ephemeral` -> `"5m"`, `Persistent` -> `"1h"`).
+pub const fn map_ollama_keep_alive(retention: CacheRetention) -> Option<&'static str> {
+    match retention {
+        CacheRetention::Default => None,
+        CacheRetention::Ephemeral => Some("5m"),
+        CacheRetention::Persistent => Some("1h"),
+    }
+}
+
 /// Optional Ollama runtime inference options emitted under `"options": { ... }`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OllamaRuntimeOptions {
@@ -231,6 +241,8 @@ pub struct OllamaRuntimeOptions {
     pub top_p: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop: Vec<String>,
 }
 
 impl OllamaRuntimeOptions {
@@ -240,6 +252,7 @@ impl OllamaRuntimeOptions {
             && self.num_predict.is_none()
             && self.top_p.is_none()
             && self.top_k.is_none()
+            && self.stop.is_empty()
     }
 }
 
@@ -293,6 +306,9 @@ pub struct OllamaChatConfig {
     /// Whether to request NDJSON streaming (`"stream": true`).
     #[serde(default = "default_true")]
     pub stream: bool,
+    /// Bounded pre-delta transient HTTP and benign empty-completion retry policy (`R9`, `R13`).
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
 }
 
 const fn default_timeout_ms() -> u64 {
@@ -332,6 +348,7 @@ impl OllamaChatConfig {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             max_line_bytes: DEFAULT_MAX_NDJSON_LINE_BYTES,
             stream: true,
+            retry_policy: RetryPolicy::default(),
         }
     }
 
@@ -377,6 +394,26 @@ impl OllamaChatConfig {
 
     pub fn with_num_predict(mut self, num_predict: u32) -> Self {
         self.options.num_predict = Some(num_predict);
+        self
+    }
+
+    pub fn with_top_p(mut self, top_p: f64) -> Self {
+        self.options.top_p = Some(top_p);
+        self
+    }
+
+    pub fn with_top_k(mut self, top_k: u32) -> Self {
+        self.options.top_k = Some(top_k);
+        self
+    }
+
+    pub fn with_stop_sequences(mut self, stop: Vec<String>) -> Self {
+        self.options.stop = stop;
+        self
+    }
+
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 

@@ -1,0 +1,1535 @@
+//! Wave 1A regression tests for `oms-provider-ollama`:
+//! - Pre-delta transient HTTP retry (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`) with
+//!   `Retry-After` / `retry-after-ms` while preserving `ScopedHttpCredentialBroker` and
+//!   `RedirectPolicy::DenyAll` (`R9`, `R13`, `R19`).
+//! - Non-retry invariant once any assistant delta (`TextDelta` or `ReasoningDelta`) has been
+//!   emitted downstream (`R9`, `R13`).
+//! - Safe benign empty-completion retry via `evaluate_empty_completion_retry` without duplicate
+//!   lifecycle events.
+//! - Native multimodal `ImageRef` wire encoding (`message.images: ["<raw-base64>"]`) plus
+//!   fail-closed invalid-MIME, oversized, empty, corrupt-digest, and missing-resolver rejection.
+//! - Wave 0 `ModelRequestOptions` encoding (`SamplingParams`, `CacheRetention`, `ServiceTier`)
+//!   through `Provider::stream_turn_with_options` against mock HTTP servers.
+
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt::Write as _,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
+    ContentBlock, ContentDigest, HttpBrokerRequest, HttpBrokerResponse, MessageRole,
+    ModelRequestOptions, ModelRole, ProviderAccountAffinity, ProviderEvent, ProviderFinishReason,
+    ProviderRequestPlan, RedirectPolicy, RunId, SamplingParams, SecretHandleId, ServiceTier,
+    SessionId, TurnId,
+};
+use oms_provider_ollama::{
+    EncodeOptions, FixedClock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryImagePayloadResolver, OllamaChatConfig, OllamaChatProvider, OllamaError, RetryPolicy,
+    encode_ollama_chat_request_with_options, map_ollama_keep_alive,
+};
+use oms_provider_support::{MAX_INLINE_IMAGE_BYTES, encode_base64};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
+use oms_security_runtime::{
+    BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
+    StreamingLiteralRedactor, canonical_origin,
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    time::Instant,
+};
+use url::Url;
+
+#[derive(Debug, Clone)]
+struct CapturedHttpRequest {
+    request_line: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
+    let mut buf = Vec::with_capacity(4096);
+    let header_end = loop {
+        let mut tmp = [0u8; 1024];
+        let read_len = stream.read(&mut tmp).await.expect("read HTTP request");
+        if read_len == 0 {
+            break buf.len();
+        }
+        buf.extend_from_slice(&tmp[..read_len]);
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines.next().unwrap_or("").to_owned();
+    let mut headers = BTreeMap::new();
+    let mut content_length = 0usize;
+
+    for line in lines {
+        if let Some((raw_name, raw_value)) = line.split_once(':') {
+            let key = raw_name.trim().to_ascii_lowercase();
+            let val = raw_value.trim().to_owned();
+            if key == "content-length" {
+                content_length = val.parse::<usize>().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    let already_read = buf.len().saturating_sub(header_end);
+    let mut body = buf[header_end..].to_vec();
+    if content_length > already_read {
+        let mut rest = vec![0u8; content_length - already_read];
+        stream
+            .read_exact(&mut rest)
+            .await
+            .expect("read HTTP request body");
+        body.extend_from_slice(&rest);
+    }
+
+    CapturedHttpRequest {
+        request_line,
+        headers,
+        body,
+    }
+}
+
+type ScriptedHttpResponse<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+
+async fn write_http_response(
+    socket: &mut TcpStream,
+    status_line: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) {
+    let mut head = format!("HTTP/1.1 {status_line}\r\nContent-Type: application/x-ndjson\r\n");
+    for (name, value) in extra_headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    write!(
+        head,
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket.write_all(body.as_bytes()).await.unwrap();
+    drop(socket.shutdown().await);
+}
+
+fn user_message(entry_id: u64, content: Vec<ContentBlock>) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: entry_id.checked_sub(1).filter(|parent| *parent > 0),
+        turn_id: TurnId::new(entry_id),
+        role: MessageRole::User,
+        content,
+        created_at_unix_ms: 1_750_000_000_000 + entry_id,
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn make_plan(turn_id: u64, model: &str, messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
+    ProviderRequestPlan {
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        run_id: RunId::initial(),
+        turn_id: TurnId::new(turn_id),
+        attempt_id: AttemptId::initial(),
+        model: model.to_owned(),
+        messages,
+        tools: Vec::new(),
+        rendered_contributions: Vec::new(),
+        replay_attachments: Vec::new(),
+        continuation: None,
+        projection_constraints: None,
+        cache_routing_key: None,
+        prefix_fingerprint: None,
+        authorization_domain: AuthorizationDomain::new("domain-ollama-wave1a").unwrap(),
+        plan_digest: ContentDigest::sha256_of(format!("wave1a-plan-{turn_id}").as_bytes()),
+    }
+}
+
+fn simple_user_plan(prompt: &str) -> ProviderRequestPlan {
+    make_plan(
+        1,
+        "qwen3:32b",
+        vec![user_message(
+            1,
+            vec![ContentBlock::Text {
+                text: prompt.to_owned(),
+            }],
+        )],
+    )
+}
+
+async fn drain_events(mut rx: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
+    let mut out = Vec::new();
+    while let Some(event) = rx.recv().await {
+        out.push(event);
+    }
+    out
+}
+
+enum ScriptedStep {
+    BrokerError(SdkError),
+    HttpStream {
+        status: u16,
+        headers: BTreeMap<String, String>,
+        chunks: Vec<Result<Vec<u8>, SdkError>>,
+    },
+}
+
+#[derive(Default)]
+struct ScriptedRetryBroker {
+    steps: Mutex<VecDeque<ScriptedStep>>,
+    attempts: AtomicUsize,
+}
+
+impl ScriptedRetryBroker {
+    fn push_error(&self, error: SdkError) {
+        self.steps
+            .lock()
+            .unwrap()
+            .push_back(ScriptedStep::BrokerError(error));
+    }
+
+    fn push_http(
+        &self,
+        status: u16,
+        headers: &[(&str, &str)],
+        chunks: Vec<Result<Vec<u8>, SdkError>>,
+    ) {
+        let header_map = headers
+            .iter()
+            .map(|(key, val)| ((*key).to_owned(), (*val).to_owned()))
+            .collect();
+        self.steps
+            .lock()
+            .unwrap()
+            .push_back(ScriptedStep::HttpStream {
+                status,
+                headers: header_map,
+                chunks,
+            });
+    }
+
+    fn attempt_count(&self) -> usize {
+        self.attempts.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for ScriptedRetryBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal(
+            "streaming transport expected".to_owned(),
+        ))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        let step = self
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("scripted broker ran out of responses");
+        match step {
+            ScriptedStep::BrokerError(err) => Err(err),
+            ScriptedStep::HttpStream {
+                status,
+                headers,
+                chunks,
+            } => {
+                let (sender, receiver) = mpsc::channel(chunks.len().max(1));
+                for chunk in chunks {
+                    sender.try_send(chunk).unwrap();
+                }
+                Ok(HttpBrokerStreamResponse {
+                    status,
+                    headers,
+                    final_url: req.url,
+                    redirect_count: 0,
+                    chunks: receiver,
+                })
+            }
+        }
+    }
+}
+
+struct StubTooLargeResolver {
+    reported_bytes: usize,
+    calls: AtomicUsize,
+}
+
+impl ImagePayloadResolver for StubTooLargeResolver {
+    fn resolve_image_bytes(
+        &self,
+        _blob_ref: &BlobRef,
+        _media_type: &str,
+        _max_bytes: usize,
+    ) -> ImagePayloadLookup {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        ImagePayloadLookup::TooLarge {
+            byte_len: self.reported_bytes,
+        }
+    }
+}
+
+// ============================================================================
+// Deliverable 1: Pre-Delta Transient HTTP Retry & Empty-Completion Retry
+// ============================================================================
+
+#[tokio::test]
+async fn pre_delta_transient_http_statuses_retry_with_retry_after_and_broker_auth() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let endpoint = format!("http://{addr}/api/chat");
+
+    let captured = Arc::new(Mutex::new(Vec::<CapturedHttpRequest>::new()));
+    let captured_srv = Arc::clone(&captured);
+
+    let server = tokio::spawn(async move {
+        let scripted: [ScriptedHttpResponse<'_>; 4] = [
+            (
+                "429 Too Many Requests",
+                &[("Retry-After", "0.05")],
+                "{\"error\":\"rate limited\"}",
+            ),
+            (
+                "529 Site Overloaded",
+                &[("retry-after-ms", "40")],
+                "{\"error\":\"overloaded\"}",
+            ),
+            (
+                "503 Service Unavailable",
+                &[("Retry-After", "0")],
+                "{\"error\":\"temporarily unavailable\"}",
+            ),
+            (
+                "200 OK",
+                &[],
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"Recovered after backoff\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":12,\"eval_count\":4}\n",
+            ),
+        ];
+
+        for (status_line, headers, body) in scripted {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            captured_srv.lock().unwrap().push(req);
+            write_http_response(&mut socket, status_line, headers, body).await;
+        }
+    });
+
+    let raw_token = "ollama-retry-secret-token-998877";
+    let handle = SecretHandleId::new("ollama-api-key").unwrap();
+    let parsed_endpoint = Url::parse(&endpoint).unwrap();
+    let origin = canonical_origin(&parsed_endpoint).unwrap();
+    let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+        "ollama-api-key",
+        raw_token.as_bytes().to_vec(),
+        b"[REDACTED]".to_vec(),
+    )])
+    .unwrap();
+    let broker = Arc::new(
+        ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
+            .unwrap()
+            .with_redactor(redactor),
+    );
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                handle.clone(),
+                raw_token,
+                vec![origin],
+                vec!["/api/chat".to_owned()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let policy = RetryPolicy::default()
+        .with_max_attempts(4)
+        .with_base_delay(Duration::from_millis(5))
+        .with_max_delay(Duration::from_millis(200))
+        .with_max_total_wait(Duration::from_secs(2));
+
+    let cfg = OllamaChatConfig::new(
+        Some(&base_url),
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-retry-cloud").unwrap(),
+    )
+    .with_secret_handle(handle)
+    .with_retry_policy(policy);
+    assert_eq!(cfg.redirect_policy, RedirectPolicy::DenyAll);
+
+    let provider = OllamaChatProvider::new(cfg, broker)
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_750_000_000_000)));
+
+    let started = Instant::now();
+    let (tx, rx) = mpsc::channel(32);
+    let result = Provider::stream_turn(&provider, simple_user_plan("retry please"), tx)
+        .await
+        .expect("transient 429/529/503 responses must retry and succeed");
+    let elapsed = started.elapsed();
+    let events = drain_events(rx).await;
+    server.await.unwrap();
+
+    assert_eq!(result.finish_reason, ProviderFinishReason::Stop);
+    assert_eq!(
+        result.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Recovered after backoff".to_owned()
+        }]
+    );
+    assert!(
+        elapsed >= Duration::from_millis(80),
+        "expected Retry-After delays (50ms + 40ms) to be honored, elapsed={elapsed:?}"
+    );
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    for req in reqs.iter() {
+        assert!(req.request_line.starts_with("POST /api/chat "));
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some("Bearer ollama-retry-secret-token-998877")
+        );
+    }
+
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::UsageUpdate(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pre_delta_retry_covers_all_transient_codes_and_respects_non_retryable_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let request_count_srv = Arc::clone(&request_count);
+
+    let server = tokio::spawn(async move {
+        let responses: [ScriptedHttpResponse<'_>; 9] = [
+            // Batch A: 408 -> 424 -> 500 -> 502 -> 504 -> 200 OK
+            ("408 Request Timeout", &[], "{\"error\":\"timeout\"}"),
+            ("424 Failed Dependency", &[], "{\"error\":\"dependency\"}"),
+            ("500 Internal Server Error", &[], "{\"error\":\"internal\"}"),
+            ("502 Bad Gateway", &[], "{\"error\":\"bad gateway\"}"),
+            (
+                "504 Gateway Timeout",
+                &[],
+                "{\"error\":\"gateway timeout\"}",
+            ),
+            (
+                "200 OK",
+                &[],
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"All transient recovered\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+            ),
+            // Batch B: 503 with X-Should-Retry: false -> must NOT retry
+            (
+                "503 Service Unavailable",
+                &[("X-Should-Retry", "false")],
+                "{\"error\":\"do not retry\"}",
+            ),
+            // Batch C: 429 with zero quota header -> must NOT retry
+            (
+                "429 Too Many Requests",
+                &[("x-ratelimit-limit-requests", "0"), ("Retry-After", "1")],
+                "{\"error\":\"quota exhausted\"}",
+            ),
+            // Batch D: 400 Bad Request -> must NOT retry
+            ("400 Bad Request", &[], "{\"error\":\"bad request\"}"),
+        ];
+
+        for (status_line, headers, body) in responses {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request_count_srv.fetch_add(1, Ordering::SeqCst);
+            let _req = read_http_request(&mut socket).await;
+            write_http_response(&mut socket, status_line, headers, body).await;
+        }
+    });
+
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let fast_policy = RetryPolicy::default()
+        .with_max_attempts(6)
+        .with_base_delay(Duration::from_millis(1))
+        .with_max_delay(Duration::from_millis(5))
+        .with_max_total_wait(Duration::from_secs(1));
+    let cfg = OllamaChatConfig::new(
+        Some(&base_url),
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-transient-matrix").unwrap(),
+    )
+    .with_retry_policy(fast_policy);
+    let provider = OllamaChatProvider::new(cfg, broker).unwrap();
+
+    // Batch A succeeds on attempt 6 after 408/424/500/502/504.
+    let (tx_ok, _rx_ok) = mpsc::channel(16);
+    let ok = provider
+        .stream_turn_typed(simple_user_plan("transient matrix"), tx_ok)
+        .await
+        .unwrap();
+    assert_eq!(
+        ok.assistant_content,
+        vec![ContentBlock::Text {
+            text: "All transient recovered".to_owned()
+        }]
+    );
+    assert_eq!(request_count.load(Ordering::SeqCst), 6);
+
+    // Batch B: X-Should-Retry: false fails immediately after 1 request.
+    let (tx_no_retry, _rx_no_retry) = mpsc::channel(16);
+    let err_no_retry = provider
+        .stream_turn_typed(simple_user_plan("no retry header"), tx_no_retry)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_no_retry,
+        OllamaError::HttpStatus { status: 503, .. }
+    ));
+    assert_eq!(request_count.load(Ordering::SeqCst), 7);
+
+    // Batch C: 429 zero-quota fails immediately after 1 request.
+    let (tx_zero_quota, _rx_zero_quota) = mpsc::channel(16);
+    let err_zero = provider
+        .stream_turn_typed(simple_user_plan("zero quota"), tx_zero_quota)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_zero,
+        OllamaError::HttpStatus { status: 429, .. }
+    ));
+    assert_eq!(request_count.load(Ordering::SeqCst), 8);
+
+    // Batch D: 400 Bad Request fails immediately after 1 request.
+    let (tx_bad, _rx_bad) = mpsc::channel(16);
+    let err_bad = provider
+        .stream_turn_typed(simple_user_plan("bad request"), tx_bad)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_bad,
+        OllamaError::HttpStatus { status: 400, .. }
+    ));
+    assert_eq!(request_count.load(Ordering::SeqCst), 9);
+
+    server.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn pre_delta_retry_honors_integer_retry_after_and_imf_fixdate_timestamps() {
+    // 2024-02-29T00:00:00Z = 1_709_164_800_000 ms
+    let clock = Arc::new(FixedClock::new(1_709_164_800_000));
+    let broker = Arc::new(ScriptedRetryBroker::default());
+    broker.push_http(
+        429,
+        &[("Retry-After", "3")],
+        vec![Ok(b"{\"error\":\"slow down\"}".to_vec())],
+    );
+    // 4 seconds after FixedClock timestamp (2024-02-29T00:00:04 GMT)
+    broker.push_http(
+        503,
+        &[("Retry-After", "Thu, 29 Feb 2024 00:00:04 GMT")],
+        vec![Ok(b"{\"error\":\"warming up\"}".to_vec())],
+    );
+    broker.push_http(
+        200,
+        &[],
+        vec![Ok(
+            b"{\"message\":{\"role\":\"assistant\",\"content\":\"Ready\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                .to_vec(),
+        )],
+    );
+
+    let cfg = OllamaChatConfig::new(
+        None,
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-imf").unwrap(),
+    );
+    let policy = RetryPolicy::default()
+        .with_max_attempts(4)
+        .with_base_delay(Duration::from_millis(100))
+        .with_max_delay(Duration::from_secs(10))
+        .with_max_total_wait(Duration::from_secs(20));
+
+    let provider =
+        OllamaChatProvider::new(cfg, Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>)
+            .unwrap()
+            .with_clock(clock)
+            .with_retry_policy(policy);
+
+    let started = Instant::now();
+    let (tx, _rx) = mpsc::channel(16);
+    let turn = provider
+        .stream_turn_typed(simple_user_plan("wait for fixdate"), tx)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(broker.attempt_count(), 3);
+    assert_eq!(
+        turn.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Ready".to_owned()
+        }]
+    );
+    assert!(
+        elapsed >= Duration::from_secs(7),
+        "expected paused clock to advance >= 7s (3s + 4s), got {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn pre_delta_retry_preserves_deny_all_redirect_rejection_without_retrying() {
+    let canary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let canary_addr = canary_listener.local_addr().unwrap();
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let canary_hits_srv = Arc::clone(&canary_hits);
+
+    let _canary_task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = canary_listener.accept().await {
+            canary_hits_srv.fetch_add(1, Ordering::SeqCst);
+            drop(socket.shutdown().await);
+        }
+    });
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let base_url = format!("http://{origin_addr}");
+    let redirect_target = format!("http://{canary_addr}/steal");
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let origin_hits_srv = Arc::clone(&origin_hits);
+
+    let origin_task = tokio::spawn(async move {
+        // Attempt 1: 429 retryable
+        {
+            let (mut socket, _) = origin_listener.accept().await.unwrap();
+            origin_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _req = read_http_request(&mut socket).await;
+            write_http_response(
+                &mut socket,
+                "429 Too Many Requests",
+                &[("retry-after-ms", "5")],
+                "{\"error\":\"retry once\"}",
+            )
+            .await;
+        }
+        // Attempt 2: 302 redirect -> must fail closed immediately without further retries!
+        {
+            let (mut socket, _) = origin_listener.accept().await.unwrap();
+            origin_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _req = read_http_request(&mut socket).await;
+            write_http_response(
+                &mut socket,
+                "302 Found",
+                &[("Location", &redirect_target)],
+                "",
+            )
+            .await;
+        }
+    });
+
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let cfg = OllamaChatConfig::new(
+        Some(&base_url),
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-redirect-retry").unwrap(),
+    )
+    .with_retry_policy(
+        RetryPolicy::default()
+            .with_max_attempts(4)
+            .with_base_delay(Duration::from_millis(2))
+            .with_max_delay(Duration::from_millis(20)),
+    );
+    let provider = OllamaChatProvider::new(cfg, broker).unwrap();
+
+    let (tx, _rx) = mpsc::channel(16);
+    let err = provider
+        .stream_turn_typed(simple_user_plan("no redirects"), tx)
+        .await
+        .expect_err("302 redirect on retry attempt MUST fail closed");
+    origin_task.await.unwrap();
+
+    assert!(matches!(
+        err,
+        OllamaError::Broker(SdkError::CapabilityDenied(_))
+    ));
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn retry_policy_no_retry_stops_after_first_transient_failure() {
+    let broker = Arc::new(ScriptedRetryBroker::default());
+    broker.push_http(
+        503,
+        &[("Retry-After", "1")],
+        vec![Ok(b"{\"error\":\"unavailable\"}".to_vec())],
+    );
+
+    let cfg = OllamaChatConfig::new(
+        None,
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-no-retry").unwrap(),
+    )
+    .with_retry_policy(RetryPolicy::no_retry());
+    let provider =
+        OllamaChatProvider::new(cfg, Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>).unwrap();
+
+    let (tx, _rx) = mpsc::channel(16);
+    let err = provider
+        .stream_turn_typed(simple_user_plan("single shot"), tx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OllamaError::HttpStatus { status: 503, .. }));
+    assert_eq!(broker.attempt_count(), 1);
+}
+
+#[tokio::test]
+async fn mid_stream_disconnect_after_text_or_reasoning_delta_never_retries() {
+    // Case A: TextDelta already emitted before ConnectionLost -> MUST NOT retry (R9/R13).
+    let text_broker = Arc::new(ScriptedRetryBroker::default());
+    text_broker.push_http(
+        200,
+        &[],
+        vec![
+            Ok(
+                b"{\"message\":{\"role\":\"assistant\",\"content\":\"Partial \"},\"done\":false}\n"
+                    .to_vec(),
+            ),
+            Err(SdkError::connection_lost("peer closed mid-stream")),
+        ],
+    );
+    // Queue a second response that MUST NOT be consumed if post-delta retry is blocked.
+    text_broker.push_http(
+        200,
+        &[],
+        vec![Ok(
+            b"{\"message\":{\"role\":\"assistant\",\"content\":\"Duplicate\"},\"done\":true}\n"
+                .to_vec(),
+        )],
+    );
+
+    let fast_policy = RetryPolicy::default()
+        .with_max_attempts(4)
+        .with_base_delay(Duration::from_millis(1))
+        .with_max_delay(Duration::from_millis(10));
+    let cfg = OllamaChatConfig::new(
+        None,
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-post-delta").unwrap(),
+    )
+    .with_retry_policy(fast_policy);
+
+    let provider_text = OllamaChatProvider::new(
+        cfg.clone(),
+        Arc::clone(&text_broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap();
+    let (tx_text, rx_text) = mpsc::channel(16);
+    let err_text = provider_text
+        .stream_turn_typed(simple_user_plan("stream then drop"), tx_text)
+        .await
+        .expect_err("mid-stream disconnect after TextDelta must fail without retry");
+    let events_text = drain_events(rx_text).await;
+
+    assert!(matches!(
+        err_text,
+        OllamaError::Broker(SdkError::ConnectionLost(_))
+    ));
+    assert_eq!(text_broker.attempt_count(), 1);
+    assert!(
+        events_text.iter().any(
+            |event| matches!(event, ProviderEvent::TextDelta { delta } if delta == "Partial ")
+        )
+    );
+    assert!(
+        !events_text
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::Completed(_)))
+    );
+
+    // Case B: ReasoningDelta already emitted before TimedOut -> MUST NOT retry (R9/R13).
+    let think_broker = Arc::new(ScriptedRetryBroker::default());
+    think_broker.push_http(
+        200,
+        &[],
+        vec![
+            Ok(
+                b"{\"message\":{\"role\":\"assistant\",\"thinking\":\"Step 1\",\"content\":\"\"},\"done\":false}\n"
+                    .to_vec(),
+            ),
+            Err(SdkError::TimedOut("stream idle timeout".to_owned())),
+        ],
+    );
+    think_broker.push_http(
+        200,
+        &[],
+        vec![Ok(
+            b"{\"message\":{\"role\":\"assistant\",\"content\":\"Should not run\"},\"done\":true}\n"
+                .to_vec(),
+        )],
+    );
+
+    let provider_think = OllamaChatProvider::new(
+        cfg,
+        Arc::clone(&think_broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap();
+    let (tx_think, rx_think) = mpsc::channel(16);
+    let err_think = provider_think
+        .stream_turn_typed(simple_user_plan("think then timeout"), tx_think)
+        .await
+        .expect_err("mid-stream timeout after ReasoningDelta must fail without retry");
+    let events_think = drain_events(rx_think).await;
+
+    assert!(matches!(
+        err_think,
+        OllamaError::Broker(SdkError::TimedOut(_))
+    ));
+    assert_eq!(think_broker.attempt_count(), 1);
+    assert!(events_think.iter().any(
+        |event| matches!(event, ProviderEvent::ReasoningDelta { delta } if delta == "Step 1")
+    ));
+}
+
+#[tokio::test]
+async fn pre_delta_transport_failures_before_any_delta_retry_cleanly() {
+    let broker = Arc::new(ScriptedRetryBroker::default());
+    broker.push_error(SdkError::TimedOut("connect header timeout".to_owned()));
+    broker.push_http(
+        200,
+        &[],
+        vec![
+            Ok(
+                b"{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":false}\n"
+                    .to_vec(),
+            ),
+            Err(SdkError::connection_lost("reset before any delta")),
+        ],
+    );
+    broker.push_http(
+        200,
+        &[],
+        vec![Ok(
+            b"{\"message\":{\"role\":\"assistant\",\"content\":\"Clean third attempt\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                .to_vec(),
+        )],
+    );
+
+    let cfg = OllamaChatConfig::new(
+        None,
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-pre-delta-transport").unwrap(),
+    )
+    .with_retry_policy(
+        RetryPolicy::default()
+            .with_max_attempts(4)
+            .with_base_delay(Duration::from_millis(1))
+            .with_max_delay(Duration::from_millis(5)),
+    );
+    let provider =
+        OllamaChatProvider::new(cfg, Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>).unwrap();
+
+    let (tx, rx) = mpsc::channel(16);
+    let result = provider
+        .stream_turn_typed(simple_user_plan("recover transport"), tx)
+        .await
+        .unwrap();
+    let events = drain_events(rx).await;
+
+    assert_eq!(broker.attempt_count(), 3);
+    assert_eq!(
+        result.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Clean third attempt".to_owned()
+        }]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn benign_empty_completion_retries_and_recovers_without_duplicate_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let request_count_srv = Arc::clone(&request_count);
+
+    let server = tokio::spawn(async move {
+        let bodies = [
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":20,\"eval_count\":0}\n",
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"Recovered from empty\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":20,\"eval_count\":4}\n",
+        ];
+        for body in bodies {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request_count_srv.fetch_add(1, Ordering::SeqCst);
+            let _req = read_http_request(&mut socket).await;
+            write_http_response(&mut socket, "200 OK", &[], body).await;
+        }
+    });
+
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let cfg = OllamaChatConfig::new(
+        Some(&base_url),
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-empty-recover").unwrap(),
+    )
+    .with_retry_policy(
+        RetryPolicy::default()
+            .with_base_delay(Duration::from_millis(1))
+            .with_max_delay(Duration::from_millis(10))
+            .with_empty_completion_retries(2),
+    );
+    let provider = OllamaChatProvider::new(cfg, broker).unwrap();
+
+    let (tx, rx) = mpsc::channel(32);
+    let result = provider
+        .stream_turn_typed(simple_user_plan("recover empty"), tx)
+        .await
+        .unwrap();
+    let events = drain_events(rx).await;
+    server.await.unwrap();
+
+    assert_eq!(request_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        result.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Recovered from empty".to_owned()
+        }]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::UsageUpdate(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn empty_completion_exhaustion_and_non_benign_cases_commit_once_without_over_retrying() {
+    // Exhausted budget commits terminal events exactly once.
+    let broker_exhausted = Arc::new(ScriptedRetryBroker::default());
+    let empty_stop = b"{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":10,\"eval_count\":0}\n".to_vec();
+    broker_exhausted.push_http(200, &[], vec![Ok(empty_stop.clone())]);
+    broker_exhausted.push_http(200, &[], vec![Ok(empty_stop)]);
+
+    let policy = RetryPolicy::default()
+        .with_base_delay(Duration::from_millis(1))
+        .with_max_delay(Duration::from_millis(5))
+        .with_empty_completion_retries(1);
+    let cfg = OllamaChatConfig::new(
+        None,
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-empty-bounds").unwrap(),
+    )
+    .with_retry_policy(policy);
+    let provider_exhausted = OllamaChatProvider::new(
+        cfg.clone(),
+        Arc::clone(&broker_exhausted) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap();
+
+    let (tx_exh, rx_exh) = mpsc::channel(16);
+    let exhausted_result = provider_exhausted
+        .stream_turn_typed(simple_user_plan("still empty"), tx_exh)
+        .await
+        .unwrap();
+    let events_exh = drain_events(rx_exh).await;
+    assert_eq!(broker_exhausted.attempt_count(), 2);
+    assert_eq!(exhausted_result.assistant_content, Vec::new());
+    assert_eq!(
+        events_exh
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+            .count(),
+        1
+    );
+
+    // Non-benign cases must NOT retry (1 request each):
+    // 1) done_reason == "length"
+    // 2) eval_count > 1
+    // 3) whitespace-only delta already emitted downstream
+    for body in [
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"length\",\"eval_count\":0}\n",
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"eval_count\":5}\n",
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"   \"},\"done\":true,\"done_reason\":\"stop\",\"eval_count\":1}\n",
+    ] {
+        let single_broker = Arc::new(ScriptedRetryBroker::default());
+        single_broker.push_http(200, &[], vec![Ok(body.as_bytes().to_vec())]);
+        let single_provider = OllamaChatProvider::new(
+            cfg.clone(),
+            Arc::clone(&single_broker) as Arc<dyn HttpCredentialBroker>,
+        )
+        .unwrap();
+        let (tx_single, _rx_single) = mpsc::channel(16);
+        let _turn = single_provider
+            .stream_turn_typed(simple_user_plan("no empty retry"), tx_single)
+            .await
+            .unwrap();
+        assert_eq!(single_broker.attempt_count(), 1, "body={body}");
+    }
+}
+
+// ============================================================================
+// Deliverable 2: Native Multimodal `ImageRef` Wire Encoding & Fail-Closed Guards
+// ============================================================================
+
+#[tokio::test]
+async fn multimodal_user_images_encode_as_ollama_raw_base64_array_over_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let captured = Arc::new(Mutex::new(Vec::<CapturedHttpRequest>::new()));
+    let captured_srv = Arc::clone(&captured);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            captured_srv.lock().unwrap().push(req);
+            write_http_response(
+                &mut socket,
+                "200 OK",
+                &[],
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"Two raster images observed.\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+            )
+            .await;
+        }
+    });
+
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-bytes".to_vec();
+    let png_digest = ContentDigest::sha256_of(&png_bytes);
+    let png_ref = BlobRef::new(format!("blob:{png_digest}")).unwrap();
+
+    let jpeg_bytes = b"\xff\xd8\xff\xe0fake-jpeg-bytes".to_vec();
+    let jpeg_ref = BlobRef::new("blob:image-jpeg-sample").unwrap();
+
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(png_ref.clone(), png_bytes.clone());
+    resolver.insert(jpeg_ref.clone(), jpeg_bytes.clone());
+
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let cfg = OllamaChatConfig::new(
+        Some(&base_url),
+        "qwen2.5vl:7b",
+        ProviderAccountAffinity::new("acct-vision").unwrap(),
+    );
+    let provider = OllamaChatProvider::new(cfg, broker)
+        .unwrap()
+        .with_image_resolver(Arc::new(resolver));
+
+    // Request 1: Multimodal user turn with text + 2 images.
+    let multimodal_plan = make_plan(
+        1,
+        "qwen2.5vl:7b",
+        vec![user_message(
+            1,
+            vec![
+                ContentBlock::Text {
+                    text: "Compare these two diagrams".to_owned(),
+                },
+                ContentBlock::ImageRef {
+                    blob_ref: png_ref,
+                    media_type: "image/png".to_owned(),
+                },
+                ContentBlock::ImageRef {
+                    blob_ref: jpeg_ref,
+                    media_type: " IMAGE/JPEG ; charset=binary ".to_owned(),
+                },
+            ],
+        )],
+    );
+    let (tx_multi, _rx_multi) = mpsc::channel(16);
+    let turn = Provider::stream_turn(&provider, multimodal_plan, tx_multi)
+        .await
+        .unwrap();
+    assert_eq!(turn.finish_reason, ProviderFinishReason::Stop);
+
+    // Request 2: Text-only user turn omits `images`.
+    let (tx_text, _rx_text) = mpsc::channel(16);
+    let _plain = Provider::stream_turn(&provider, simple_user_plan("Plain text only"), tx_text)
+        .await
+        .unwrap();
+    server.await.unwrap();
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+
+    let body_multi: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let user_msg = &body_multi["messages"][0];
+    assert_eq!(user_msg["role"], "user");
+    assert_eq!(user_msg["content"], "Compare these two diagrams");
+    let images = user_msg["images"]
+        .as_array()
+        .expect("multimodal user message must include `images` array");
+    assert_eq!(images.len(), 2);
+    let expected_png_b64 = encode_base64(&png_bytes);
+    let expected_jpeg_b64 = encode_base64(&jpeg_bytes);
+    assert_eq!(images[0], Value::String(expected_png_b64));
+    assert_eq!(images[1], Value::String(expected_jpeg_b64));
+    // Ollama requires raw base64 without data URI prefixes.
+    assert!(!images[0].as_str().unwrap().starts_with("data:"));
+    assert!(!images[1].as_str().unwrap().starts_with("data:"));
+
+    let body_plain: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    assert!(body_plain["messages"][0].get("images").is_none());
+}
+
+#[tokio::test]
+async fn multimodal_image_encoding_rejects_invalid_mime_oversized_corrupt_and_missing_resolver() {
+    let cfg = OllamaChatConfig::new(
+        None,
+        "qwen2.5vl:7b",
+        ProviderAccountAffinity::new("acct-vision-errors").unwrap(),
+    );
+
+    let image_plan = |blob_ref: BlobRef, media_type: &str| {
+        make_plan(
+            1,
+            "qwen2.5vl:7b",
+            vec![user_message(
+                1,
+                vec![ContentBlock::ImageRef {
+                    blob_ref,
+                    media_type: media_type.to_owned(),
+                }],
+            )],
+        )
+    };
+
+    // 1. Invalid MIME types fail closed BEFORE invoking resolver or HTTP broker.
+    let too_large_stub = Arc::new(StubTooLargeResolver {
+        reported_bytes: MAX_INLINE_IMAGE_BYTES + 1,
+        calls: AtomicUsize::new(0),
+    });
+    for bad_mime in [
+        "image/svg+xml",
+        "text/html",
+        "application/pdf",
+        "image/png\r\nX-Injected: 1",
+    ] {
+        let plan = image_plan(BlobRef::new("blob:bad-mime").unwrap(), bad_mime);
+        let opts = EncodeOptions::new().with_image_resolver(too_large_stub.as_ref());
+        let err = encode_ollama_chat_request_with_options(&cfg, &plan, &opts).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OllamaError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
+            ),
+            "expected UnsupportedMediaType for {bad_mime:?}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        too_large_stub.calls.load(Ordering::SeqCst),
+        0,
+        "resolver must not be consulted for disallowed MIME types"
+    );
+
+    // 2. Oversized image payload reported by resolver fails closed with PayloadTooLarge.
+    let oversized_plan = image_plan(BlobRef::new("blob:oversized").unwrap(), "image/png");
+    let oversized_opts = EncodeOptions::new().with_image_resolver(too_large_stub.as_ref());
+    let oversized_err =
+        encode_ollama_chat_request_with_options(&cfg, &oversized_plan, &oversized_opts)
+            .unwrap_err();
+    assert_eq!(
+        oversized_err,
+        OllamaError::ImageEncode(ImageEncodeError::PayloadTooLarge {
+            byte_len: MAX_INLINE_IMAGE_BYTES + 1,
+            max_bytes: MAX_INLINE_IMAGE_BYTES,
+        })
+    );
+
+    // 3. Oversized payload stored in InMemoryImagePayloadResolver (> 20 MiB) also fails closed.
+    let mut mem_resolver = InMemoryImagePayloadResolver::new();
+    let big_ref = BlobRef::new("blob:twenty-mib-plus-one").unwrap();
+    mem_resolver.insert(big_ref.clone(), vec![0xAA; MAX_INLINE_IMAGE_BYTES + 1]);
+    let empty_ref = BlobRef::new("blob:empty-img").unwrap();
+    mem_resolver.insert(empty_ref.clone(), Vec::new());
+    let wrong_digest = ContentDigest::sha256_of(b"expected-bytes");
+    let corrupt_ref = BlobRef::new(format!("blob:{wrong_digest}")).unwrap();
+    mem_resolver.insert(corrupt_ref.clone(), b"tampered-bytes".to_vec());
+
+    let mem_opts = EncodeOptions::new().with_image_resolver(&mem_resolver);
+    assert!(matches!(
+        encode_ollama_chat_request_with_options(
+            &cfg,
+            &image_plan(big_ref, "image/webp"),
+            &mem_opts
+        ),
+        Err(OllamaError::ImageEncode(
+            ImageEncodeError::PayloadTooLarge {
+                max_bytes: MAX_INLINE_IMAGE_BYTES,
+                ..
+            }
+        ))
+    ));
+
+    // 4. Empty payload fails closed.
+    assert!(matches!(
+        encode_ollama_chat_request_with_options(
+            &cfg,
+            &image_plan(empty_ref, "image/png"),
+            &mem_opts
+        ),
+        Err(OllamaError::ImageEncode(
+            ImageEncodeError::EmptyPayload { .. }
+        ))
+    ));
+
+    // 5. Missing blob in resolver fails closed.
+    let missing_ref = BlobRef::new("blob:absent-img").unwrap();
+    assert!(matches!(
+        encode_ollama_chat_request_with_options(
+            &cfg,
+            &image_plan(missing_ref, "image/gif"),
+            &mem_opts
+        ),
+        Err(OllamaError::ImageEncode(
+            ImageEncodeError::MissingPayload { .. }
+        ))
+    ));
+
+    // 6. Content-addressed digest mismatch fails closed.
+    assert!(matches!(
+        encode_ollama_chat_request_with_options(
+            &cfg,
+            &image_plan(corrupt_ref, "image/png"),
+            &mem_opts
+        ),
+        Err(OllamaError::ImageEncode(ImageEncodeError::DigestMismatch(
+            _
+        )))
+    ));
+
+    // 7. Provider without ImagePayloadResolver configured fails closed with UnresolvedImage
+    //    and sends zero HTTP requests.
+    let broker = Arc::new(ScriptedRetryBroker::default());
+    let provider_no_resolver = OllamaChatProvider::new(
+        cfg.clone(),
+        Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap();
+    let unresolved_ref = BlobRef::new("blob:no-resolver").unwrap();
+    let (tx_unres, _rx_unres) = mpsc::channel(8);
+    let unres_err = provider_no_resolver
+        .stream_turn_typed(image_plan(unresolved_ref.clone(), "image/png"), tx_unres)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unres_err,
+        OllamaError::UnresolvedImage {
+            blob_ref: unresolved_ref,
+        }
+    );
+    assert_eq!(broker.attempt_count(), 0);
+
+    // Invalid MIME without resolver still surfaces UnsupportedMediaType first.
+    let (tx_bad_mime, _rx_bad_mime) = mpsc::channel(8);
+    let bad_mime_err = provider_no_resolver
+        .stream_turn_typed(
+            image_plan(
+                BlobRef::new("blob:svg-no-resolver").unwrap(),
+                "image/svg+xml",
+            ),
+            tx_bad_mime,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        bad_mime_err,
+        OllamaError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
+    ));
+    assert_eq!(broker.attempt_count(), 0);
+}
+
+// ============================================================================
+// Deliverable 3: Wave 0 `ModelRequestOptions` Support over Mock HTTP Server
+// ============================================================================
+
+#[tokio::test]
+async fn stream_turn_with_options_encodes_sampling_params_and_cache_retention_over_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let captured = Arc::new(Mutex::new(Vec::<CapturedHttpRequest>::new()));
+    let captured_srv = Arc::clone(&captured);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            captured_srv.lock().unwrap().push(req);
+            write_http_response(
+                &mut socket,
+                "200 OK",
+                &[],
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"Options honored\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+            )
+            .await;
+        }
+    });
+
+    let broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let cfg = OllamaChatConfig::new(
+        Some(&base_url),
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-options").unwrap(),
+    )
+    .with_num_ctx(32_768)
+    .with_temperature(0.9)
+    .with_stop_sequences(vec!["CFG_STOP".to_owned()]);
+    let provider = OllamaChatProvider::new(cfg, broker).unwrap();
+
+    // Request 1: Full SamplingParams + CacheRetention::Persistent + ServiceTier::Fast + ModelRole.
+    let full_sampling = SamplingParams::new()
+        .with_temperature(0.15)
+        .unwrap()
+        .with_top_p(0.85)
+        .unwrap()
+        .with_top_k(40)
+        .unwrap()
+        .with_max_output_tokens(1024)
+        .unwrap()
+        .with_stop_sequences(vec!["END".to_owned(), "\n\n".to_owned()])
+        .unwrap();
+    let full_opts = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::Fast)
+        .with_cache_retention(CacheRetention::Persistent)
+        .with_model_role(ModelRole::Plan)
+        .with_sampling(full_sampling)
+        .unwrap();
+    let envelope = simple_user_plan("full options").with_options(full_opts);
+
+    let (tx_full, _rx_full) = mpsc::channel(16);
+    let _turn_full =
+        Provider::stream_turn_with_options(&provider, envelope.plan, envelope.options, tx_full)
+            .await
+            .unwrap();
+
+    // Request 2: Partial SamplingParams (only top_p) + CacheRetention::Ephemeral preserves config defaults.
+    let partial_opts = ModelRequestOptions::new()
+        .with_cache_retention(CacheRetention::Ephemeral)
+        .with_service_tier(ServiceTier::Slow)
+        .with_sampling(SamplingParams::new().with_top_p(0.5).unwrap())
+        .unwrap();
+    let (tx_partial, _rx_partial) = mpsc::channel(16);
+    let _turn_partial = Provider::stream_turn_with_options(
+        &provider,
+        simple_user_plan("partial options"),
+        partial_opts,
+        tx_partial,
+    )
+    .await
+    .unwrap();
+
+    // Request 3: Default options omit keep_alive and preserve config options.
+    let (tx_default, _rx_default) = mpsc::channel(16);
+    let _turn_default = Provider::stream_turn_with_options(
+        &provider,
+        simple_user_plan("default options"),
+        ModelRequestOptions::default(),
+        tx_default,
+    )
+    .await
+    .unwrap();
+
+    // Request 4: Backwards-compatible `Provider::stream_turn` matches Request 3 wire shape.
+    let (tx_compat, _rx_compat) = mpsc::channel(16);
+    let _turn_compat =
+        Provider::stream_turn(&provider, simple_user_plan("default options"), tx_compat)
+            .await
+            .unwrap();
+
+    server.await.unwrap();
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+
+    let body_full: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(body_full["options"]["num_ctx"], 32_768);
+    assert_eq!(body_full["options"]["temperature"], 0.15);
+    assert_eq!(body_full["options"]["top_p"], 0.85);
+    assert_eq!(body_full["options"]["top_k"], 40);
+    assert_eq!(body_full["options"]["num_predict"], 1024);
+    assert_eq!(body_full["options"]["stop"], json!(["END", "\n\n"]));
+    assert_eq!(body_full["keep_alive"], "1h");
+    assert!(body_full.get("service_tier").is_none());
+
+    let body_partial: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    assert_eq!(body_partial["options"]["num_ctx"], 32_768);
+    assert_eq!(body_partial["options"]["temperature"], 0.9);
+    assert_eq!(body_partial["options"]["top_p"], 0.5);
+    assert_eq!(body_partial["options"]["stop"], json!(["CFG_STOP"]));
+    assert_eq!(body_partial["keep_alive"], "5m");
+    assert!(body_partial.get("service_tier").is_none());
+
+    let body_default: Value = serde_json::from_slice(&reqs[2].body).unwrap();
+    let body_compat: Value = serde_json::from_slice(&reqs[3].body).unwrap();
+    assert!(body_default.get("keep_alive").is_none());
+    assert_eq!(body_default, body_compat);
+}
+
+#[test]
+fn config_retry_policy_keep_alive_mapping_and_legacy_serde_compatibility() {
+    assert_eq!(map_ollama_keep_alive(CacheRetention::Default), None);
+    assert_eq!(map_ollama_keep_alive(CacheRetention::Ephemeral), Some("5m"));
+    assert_eq!(
+        map_ollama_keep_alive(CacheRetention::Persistent),
+        Some("1h")
+    );
+
+    let cfg = OllamaChatConfig::new(
+        None,
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-serde").unwrap(),
+    )
+    .with_top_p(0.92)
+    .with_top_k(50)
+    .with_stop_sequences(vec!["STOP".to_owned()])
+    .with_retry_policy(
+        RetryPolicy::default()
+            .with_max_attempts(5)
+            .with_base_delay(Duration::from_millis(250))
+            .with_empty_completion_retries(1),
+    );
+    let encoded = serde_json::to_string(&cfg).unwrap();
+    let decoded: OllamaChatConfig = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, cfg);
+
+    // Deserializing a legacy JSON config without `retry_policy` or `options.stop` defaults cleanly.
+    let mut legacy_val: Value = serde_json::to_value(&cfg).unwrap();
+    legacy_val.as_object_mut().unwrap().remove("retry_policy");
+    legacy_val["options"]
+        .as_object_mut()
+        .unwrap()
+        .remove("stop");
+    let legacy_decoded: OllamaChatConfig = serde_json::from_value(legacy_val).unwrap();
+    assert_eq!(legacy_decoded.retry_policy, RetryPolicy::default());
+    assert_eq!(legacy_decoded.options.stop, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn dropped_event_receiver_interrupts_retry_backoff_immediately() {
+    let broker = Arc::new(ScriptedRetryBroker::default());
+    broker.push_http(
+        429,
+        &[("Retry-After", "30")],
+        vec![Ok(b"{\"error\":\"rate limited\"}".to_vec())],
+    );
+    broker.push_http(
+        200,
+        &[],
+        vec![Ok(
+            b"{\"message\":{\"role\":\"assistant\",\"content\":\"Should not send\"},\"done\":true}\n"
+                .to_vec(),
+        )],
+    );
+
+    let cfg = OllamaChatConfig::new(
+        None,
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-drop-rx").unwrap(),
+    )
+    .with_retry_policy(
+        RetryPolicy::default()
+            .with_max_attempts(3)
+            .with_base_delay(Duration::from_secs(10))
+            .with_max_delay(Duration::from_secs(30)),
+    );
+    let provider =
+        OllamaChatProvider::new(cfg, Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>).unwrap();
+
+    let (tx, rx) = mpsc::channel(4);
+    let drop_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(rx);
+    });
+
+    let started = Instant::now();
+    let err = provider
+        .stream_turn_typed(simple_user_plan("cancel during backoff"), tx)
+        .await
+        .expect_err("dropping event receiver during retry backoff must fail cleanly");
+    drop_task.await.unwrap();
+
+    assert_eq!(err, OllamaError::StreamReceiverClosed);
+    assert_eq!(broker.attempt_count(), 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "dropping receiver should interrupt 30s Retry-After sleep immediately, elapsed={:?}",
+        started.elapsed()
+    );
+}

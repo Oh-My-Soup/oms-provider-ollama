@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use oms_contracts::{ContractError, LogicalCallId};
-use oms_provider_support::{LogicalCallIdsExhausted, UnresolvedContribution};
+use oms_contracts::{BlobRef, ContractError, LogicalCallId};
+use oms_provider_support::{ImageEncodeError, LogicalCallIdsExhausted, UnresolvedContribution};
 use oms_sdk::SdkError;
 use thiserror::Error;
 
@@ -70,6 +70,15 @@ pub enum OllamaError {
     #[error(transparent)]
     UnresolvedContribution(#[from] UnresolvedContribution),
 
+    /// Multimodal inline image validation, size-cap, digest, or payload lookup failed fail-closed.
+    #[error("image encoding error: {0}")]
+    ImageEncode(#[from] ImageEncodeError),
+
+    /// A canonical `ContentBlock::ImageRef` was present but no
+    /// [`oms_provider_support::ImagePayloadResolver`] was configured.
+    #[error("image payload for {blob_ref} cannot be resolved: no ImagePayloadResolver configured")]
+    UnresolvedImage { blob_ref: BlobRef },
+
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
     Json(String),
@@ -106,6 +115,8 @@ impl From<OllamaError> for SdkError {
             OllamaError::Broker(sdk_err) => sdk_err,
             OllamaError::Contract(contract_err) => Self::Contract(contract_err),
             OllamaError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            OllamaError::ImageEncode(img_err) => Self::InvalidArgument(img_err.to_string()),
+            OllamaError::UnresolvedImage { .. } => Self::InvalidArgument(err.to_string()),
             OllamaError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }

@@ -2,29 +2,38 @@
 //!
 //! Encodes a frozen [`ProviderRequestPlan`] into Ollama's native `/api/chat` payload:
 //! - `model`: effective model name
-//! - `messages`: `system`, `user`, `assistant` (with `thinking` & `tool_calls`), and
-//!   `tool` (with `tool_name` & `content`, preserving non-empty error content invariant)
+//! - `messages`: `system`, `user` (with native `images: ["<raw-base64>"]` for `ImageRef`s),
+//!   `assistant` (with `thinking` & `tool_calls`), and `tool` (with `tool_name` & `content`,
+//!   preserving non-empty error content invariant)
 //! - `tools`: `[{ "type": "function", "function": { "name", "description", "parameters" } }]`
 //!   sanitized through [`crate::schema::sanitize_schema_for_ollama`]
 //! - `think`: mapped via [`crate::config::map_ollama_think`]
-//! - `options`: `num_ctx`, `temperature`, `num_predict`, `top_p`, `top_k`
+//! - `options`: `num_ctx`, `temperature`, `num_predict`, `top_p`, `top_k`, `stop`
+//! - `keep_alive`: mapped from [`oms_contracts::CacheRetention`] via
+//!   [`crate::config::map_ollama_keep_alive`] (`ServiceTier` is accepted and omitted on the wire
+//!   because Ollama `/api/chat` exposes no serving tier field)
 //! - `stream`: `true` (default).
 
 use std::collections::HashSet;
 
 use oms_contracts::{
     CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
-    ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ToolDescriptor, ToolOutcome,
-    ToolResultBlock,
+    ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey,
+    ToolDescriptor, ToolOutcome, ToolResultBlock,
+};
+pub use oms_provider_support::{
+    EncodedImageBlock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryImagePayloadResolver,
 };
 use oms_provider_support::{
-    extract_host_call_order, resolve_request_contributions, turn_local_position,
+    extract_host_call_order, resolve_and_encode_image_ref, resolve_request_contributions,
+    turn_local_position, validate_image_media_type,
 };
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    config::{OllamaChatConfig, PROVIDER_MODULE_ID, map_ollama_think},
+    config::{OllamaChatConfig, PROVIDER_MODULE_ID, map_ollama_keep_alive, map_ollama_think},
     error::OllamaError,
     parse::strip_leading_think_tags,
     schema::sanitize_schema_for_ollama,
@@ -34,12 +43,16 @@ use crate::{
 #[derive(Default)]
 pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
+    pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
+    pub request_options: Option<&'a ModelRequestOptions>,
 }
 
 impl<'a> EncodeOptions<'a> {
     pub const fn new() -> Self {
         Self {
             contribution_resolver: None,
+            image_resolver: None,
+            request_options: None,
         }
     }
 
@@ -48,6 +61,16 @@ impl<'a> EncodeOptions<'a> {
         resolver: &'a dyn ContributionResolver,
     ) -> Self {
         self.contribution_resolver = Some(resolver);
+        self
+    }
+
+    pub const fn with_image_resolver(mut self, resolver: &'a dyn ImagePayloadResolver) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    pub const fn with_request_options(mut self, options: &'a ModelRequestOptions) -> Self {
+        self.request_options = Some(options);
         self
     }
 }
@@ -197,13 +220,16 @@ pub fn encode_ollama_chat_request(
 }
 
 /// Encode a frozen [`ProviderRequestPlan`] into an Ollama `/api/chat` request with
-/// optional frozen [`ContributionResolver`].
+/// optional frozen [`ContributionResolver`], [`ImagePayloadResolver`], and [`ModelRequestOptions`].
 pub fn encode_ollama_chat_request_with_options(
     config: &OllamaChatConfig,
     plan: &ProviderRequestPlan,
     opts: &EncodeOptions<'_>,
 ) -> Result<EncodedOllamaRequest, OllamaError> {
     config.validate()?;
+    if let Some(request_options) = opts.request_options {
+        request_options.validate()?;
+    }
     let model = effective_model(config, plan).to_owned();
     let compatibility_key = config.compatibility_key_for_model(&model);
 
@@ -258,8 +284,7 @@ pub fn encode_ollama_chat_request_with_options(
                 }
             }
             MessageRole::User => {
-                let text = join_text_blocks(&msg.content);
-                messages.push(json!({ "role": "user", "content": text }));
+                messages.push(encode_user_message(&msg.content, opts.image_resolver)?);
             }
             MessageRole::Assistant => {
                 call_order = extract_host_call_order(msg);
@@ -385,11 +410,43 @@ pub fn encode_ollama_chat_request_with_options(
         );
     }
 
-    if !config.options.is_empty() {
+    let mut effective_options = config.options.clone();
+    if let Some(sampling) = opts
+        .request_options
+        .and_then(|request_options| request_options.sampling.as_ref())
+    {
+        if let Some(temperature) = sampling.temperature() {
+            effective_options.temperature = Some(temperature);
+        }
+        if let Some(top_p) = sampling.top_p() {
+            effective_options.top_p = Some(top_p);
+        }
+        if let Some(top_k) = sampling.top_k() {
+            effective_options.top_k = Some(top_k);
+        }
+        if let Some(max_output_tokens) = sampling.max_output_tokens() {
+            effective_options.num_predict = Some(max_output_tokens);
+        }
+        if !sampling.stop_sequences().is_empty() {
+            effective_options.stop = sampling.stop_sequences().to_vec();
+        }
+    }
+
+    if !effective_options.is_empty() {
         root.insert(
             "options".to_owned(),
-            serde_json::to_value(&config.options)
+            serde_json::to_value(&effective_options)
                 .map_err(|error| OllamaError::Json(error.to_string()))?,
+        );
+    }
+
+    if let Some(keep_alive) = opts
+        .request_options
+        .and_then(|request_options| map_ollama_keep_alive(request_options.cache_retention))
+    {
+        root.insert(
+            "keep_alive".to_owned(),
+            Value::String(keep_alive.to_owned()),
         );
     }
 
@@ -412,6 +469,46 @@ pub fn encode_ollama_chat_request_with_options(
 
 fn user_message(text: &str) -> Value {
     json!({ "role": "user", "content": text })
+}
+
+fn encode_user_message(
+    blocks: &[ContentBlock],
+    image_resolver: Option<&dyn ImagePayloadResolver>,
+) -> Result<Value, OllamaError> {
+    let mut text_parts = Vec::new();
+    let mut images = Vec::new();
+
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } => text_parts.push(text.clone()),
+            ContentBlock::Redacted { reason, .. } => {
+                text_parts.push(format!("[redacted: {reason}]"));
+            }
+            ContentBlock::ImageRef {
+                blob_ref,
+                media_type,
+            } => {
+                let encoded = if let Some(resolver) = image_resolver {
+                    resolve_and_encode_image_ref(blob_ref, media_type, resolver, None)?
+                } else {
+                    validate_image_media_type(media_type)?;
+                    return Err(OllamaError::UnresolvedImage {
+                        blob_ref: blob_ref.clone(),
+                    });
+                };
+                images.push(Value::String(encoded.base64_data().to_owned()));
+            }
+            _ => {}
+        }
+    }
+
+    let mut obj = Map::new();
+    obj.insert("role".to_owned(), Value::String("user".to_owned()));
+    obj.insert("content".to_owned(), Value::String(text_parts.join("\n")));
+    if !images.is_empty() {
+        obj.insert("images".to_owned(), Value::Array(images));
+    }
+    Ok(Value::Object(obj))
 }
 
 fn tool_results(message: &CanonicalMessage) -> impl Iterator<Item = &ToolResultBlock> {

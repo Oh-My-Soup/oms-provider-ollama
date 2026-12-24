@@ -13,6 +13,18 @@
 //!   (`max_line_bytes`), forwards `message.thinking` and inline `<think>...</think>` into
 //!   `ProviderEvent::ReasoningDelta` + optional [`ThinkingCallback`], and accepts both
 //!   object and stringified JSON `tool_calls[].function.arguments`.
+//! - **Pre-Delta Transient HTTP & Empty-Completion Retry (`provider.rs`)**:
+//!   Wraps pre-delta turns in [`oms_provider_support::execute_pre_delta_with_retry`] with a
+//!   bounded [`RetryPolicy`] honoring `408`/`424`/`429`/`500`/`502`/`503`/`504`/`529` and
+//!   `Retry-After` strictly before any assistant delta is emitted (`R9`, `R13`), plus safe
+//!   benign empty-completion retry via [`oms_provider_support::evaluate_empty_completion_retry`].
+//! - **Multimodal `ImageRef` & `ModelRequestOptions` (`encode.rs`, `config.rs`)**:
+//!   Resolves canonical `ContentBlock::ImageRef` blocks through [`ImagePayloadResolver`] into
+//!   Ollama's native `message.images` raw-base64 array (failing closed on disallowed MIME types,
+//!   oversized/empty/corrupt payloads, or missing resolvers) and implements
+//!   [`oms_sdk::Provider::stream_turn_with_options`] mapping `SamplingParams` (`temperature`,
+//!   `top_p`, `top_k`, `max_output_tokens` -> `num_predict`, `stop_sequences` -> `stop`) and
+//!   `CacheRetention` -> `keep_alive`.
 //! - **RFC-0001 B4 & B5 Enforcement**: Leaves the native call ID empty when Ollama omits it and
 //!   sends tool results in the order of their calls, rejects duplicate/empty
 //!   explicit call IDs or malformed arguments fail-closed, supports optional brokered
@@ -33,13 +45,16 @@ pub use config::{
     DEFAULT_MAX_NDJSON_LINE_BYTES, DEFAULT_OLLAMA_CLOUD_BASE_URL, DEFAULT_OLLAMA_LOCAL_BASE_URL,
     DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
     OLLAMA_CHAT_API_FAMILY, OllamaChatConfig, OllamaReasoningEffort, OllamaRuntimeOptions,
-    OllamaThinkValue, PROVIDER_MODULE_ID, PROVIDER_VERSION, StaticEpochProvider, SystemClock,
-    ThinkingCallback, map_ollama_think, model_family, normalize_base_url,
+    OllamaThinkValue, PROVIDER_MODULE_ID, PROVIDER_VERSION, RetryPolicy, StaticEpochProvider,
+    SystemClock, ThinkingCallback, map_ollama_keep_alive, map_ollama_think, model_family,
+    normalize_base_url,
 };
 pub use encode::{
-    ContributionResolver, EncodeOptions, EncodedOllamaRequest, InMemoryContributionResolver,
-    compute_projection_digest, effective_model, encode_ollama_chat_request,
-    encode_ollama_chat_request_with_options, encode_ollama_tool, encode_tool_outcome,
+    ContributionResolver, EncodeOptions, EncodedImageBlock, EncodedOllamaRequest, ImageEncodeError,
+    ImagePayloadLookup, ImagePayloadResolver, InMemoryContributionResolver,
+    InMemoryImagePayloadResolver, compute_projection_digest, effective_model,
+    encode_ollama_chat_request, encode_ollama_chat_request_with_options, encode_ollama_tool,
+    encode_tool_outcome,
 };
 pub use error::{MalformedCorrelationKind, OllamaError};
 pub use parse::{

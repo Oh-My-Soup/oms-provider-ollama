@@ -20,6 +20,9 @@ negotiated_features = [
     "schema_sanitization",
     "positional_tool_correlation",
     "brokered_optional_bearer",
+    "pre_delta_http_retry",
+    "multimodal_images",
+    "model_request_options",
 ]
 
 [[interfaces.capabilities]]
