@@ -16,7 +16,7 @@
 //!   exposes no serving tier field)
 //! - `stream`: `true` (default).
 
-use std::{collections::HashSet, convert::Infallible};
+use std::collections::HashSet;
 
 use oms_contracts::{
     BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId,
@@ -134,59 +134,83 @@ pub fn encode_ollama_tool(desc: &ToolDescriptor) -> Value {
     })
 }
 
-/// Render a canonical [`ToolOutcome`] into plain text enforcing a non-empty message on failures.
-pub fn encode_tool_outcome(outcome: &ToolOutcome) -> String {
-    let Ok((text, _)) = format_tool_outcome(outcome, |_, _| Ok::<Option<Value>, Infallible>(None));
-    text
+fn resolve_ollama_image(
+    blob_ref: &BlobRef,
+    media_type: &str,
+    image_resolver: Option<&dyn ImagePayloadResolver>,
+) -> Result<Option<Value>, OllamaError> {
+    let Some(resolver) = image_resolver else {
+        return Ok(None);
+    };
+    match resolve_and_encode_image_ref(blob_ref, media_type, resolver, None) {
+        Ok(encoded) => Ok(Some(Value::String(encoded.base64_data().to_owned()))),
+        Err(
+            ImageEncodeError::UnsupportedMediaType { .. }
+            | ImageEncodeError::EmptyPayload { .. }
+            | ImageEncodeError::PayloadTooLarge { .. }
+            | ImageEncodeError::MissingPayload { .. },
+        ) => Ok(None),
+        Err(
+            err @ (ImageEncodeError::NotContentAddressed { .. }
+            | ImageEncodeError::DigestMismatch(_)),
+        ) => Err(OllamaError::ImageEncode(err)),
+    }
 }
 
-fn encode_tool_outcome_with_images(
+/// Single formatter mapping text, artifact, redaction, and image placeholder blocks to wire text
+/// (`CS-85`), shared across system/developer, user, assistant, and tool-result messages.
+fn format_content_block_text(block: &ContentBlock) -> Option<String> {
+    match block {
+        ContentBlock::Text { text } => Some(text.clone()),
+        ContentBlock::ArtifactRef {
+            blob_ref,
+            media_type,
+            label,
+        } => {
+            let lbl = label.as_deref().unwrap_or("artifact");
+            Some(format!("[{lbl}: {media_type} ({blob_ref})]"))
+        }
+        ContentBlock::Redacted { reason, .. } => Some(format!("[redacted: {reason}]")),
+        ContentBlock::ImageRef {
+            blob_ref,
+            media_type,
+        } => Some(format!("[image_ref: {media_type} {blob_ref}]")),
+        ContentBlock::Reasoning { .. }
+        | ContentBlock::ToolCall(_)
+        | ContentBlock::ToolResult(_) => None,
+    }
+}
+
+fn format_tool_outcome(
     outcome: &ToolOutcome,
     image_resolver: Option<&dyn ImagePayloadResolver>,
 ) -> Result<(String, Vec<Value>), OllamaError> {
-    format_tool_outcome(outcome, |blob_ref, media_type| {
-        let Some(resolver) = image_resolver else {
-            return Ok(None);
-        };
-        let encoded = resolve_and_encode_image_ref(blob_ref, media_type, resolver, None)?;
-        Ok(Some(Value::String(encoded.base64_data().to_owned())))
-    })
-}
-
-fn format_tool_outcome<E>(
-    outcome: &ToolOutcome,
-    mut resolve_image: impl FnMut(&BlobRef, &str) -> Result<Option<Value>, E>,
-) -> Result<(String, Vec<Value>), E> {
     match outcome {
         ToolOutcome::Completed { output } => {
             let mut parts = Vec::new();
             let mut images = Vec::new();
             for block in &output.content_blocks {
                 match block {
+                    ContentBlock::ImageRef {
+                        blob_ref,
+                        media_type,
+                    } => {
+                        if let Some(image_val) =
+                            resolve_ollama_image(blob_ref, media_type, image_resolver)?
+                        {
+                            images.push(image_val);
+                        } else if let Some(placeholder) = format_content_block_text(block) {
+                            parts.push(placeholder);
+                        }
+                    }
                     ContentBlock::Text { text } => {
                         if !text.is_empty() {
                             parts.push(text.clone());
                         }
                     }
-                    ContentBlock::ArtifactRef {
-                        blob_ref,
-                        media_type,
-                        label,
-                    } => {
-                        let lbl = label.as_deref().unwrap_or("artifact");
-                        parts.push(format!("[{lbl}: {media_type} ({blob_ref})]"));
-                    }
-                    ContentBlock::Redacted { reason, .. } => {
-                        parts.push(format!("[redacted: {reason}]"));
-                    }
-                    ContentBlock::ImageRef {
-                        blob_ref,
-                        media_type,
-                    } => {
-                        if let Some(image_val) = resolve_image(blob_ref, media_type)? {
-                            images.push(image_val);
-                        } else {
-                            parts.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                    ContentBlock::ArtifactRef { .. } | ContentBlock::Redacted { .. } => {
+                        if let Some(formatted) = format_content_block_text(block) {
+                            parts.push(formatted);
                         }
                     }
                     ContentBlock::Reasoning { .. }
@@ -373,22 +397,12 @@ pub fn encode_ollama_chat_request_with_options(
                                 }
                             }));
                         }
-                        ContentBlock::ArtifactRef {
-                            blob_ref,
-                            media_type,
-                            label,
-                        } => {
-                            let lbl = label.as_deref().unwrap_or("artifact");
-                            text_parts.push(format!("[{lbl}: {media_type} ({blob_ref})]"));
-                        }
-                        ContentBlock::Redacted { reason, .. } => {
-                            text_parts.push(format!("[redacted: {reason}]"));
-                        }
-                        ContentBlock::ImageRef {
-                            blob_ref,
-                            media_type,
-                        } => {
-                            text_parts.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                        ContentBlock::ArtifactRef { .. }
+                        | ContentBlock::Redacted { .. }
+                        | ContentBlock::ImageRef { .. } => {
+                            if let Some(formatted) = format_content_block_text(block) {
+                                text_parts.push(formatted);
+                            }
                         }
                         ContentBlock::ToolResult(_) => {}
                     }
@@ -427,7 +441,7 @@ pub fn encode_ollama_chat_request_with_options(
                 });
                 for result in results {
                     let (content, images) =
-                        encode_tool_outcome_with_images(&result.outcome, opts.image_resolver)?;
+                        format_tool_outcome(&result.outcome, opts.image_resolver)?;
                     let mut tool_msg = Map::new();
                     tool_msg.insert("role".to_owned(), Value::String("tool".to_owned()));
                     tool_msg.insert(
@@ -552,28 +566,22 @@ fn encode_user_message(
 
     for block in blocks {
         match block {
-            ContentBlock::Text { text } => text_parts.push(text.clone()),
-            ContentBlock::ArtifactRef {
-                blob_ref,
-                media_type,
-                label,
-            } => {
-                let lbl = label.as_deref().unwrap_or("artifact");
-                text_parts.push(format!("[{lbl}: {media_type} ({blob_ref})]"));
-            }
-            ContentBlock::Redacted { reason, .. } => {
-                text_parts.push(format!("[redacted: {reason}]"));
-            }
             ContentBlock::ImageRef {
                 blob_ref,
                 media_type,
             } => {
-                if let Some(resolver) = image_resolver {
-                    let encoded =
-                        resolve_and_encode_image_ref(blob_ref, media_type, resolver, None)?;
-                    images.push(Value::String(encoded.base64_data().to_owned()));
-                } else {
-                    text_parts.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                if let Some(image_val) = resolve_ollama_image(blob_ref, media_type, image_resolver)?
+                {
+                    images.push(image_val);
+                } else if let Some(placeholder) = format_content_block_text(block) {
+                    text_parts.push(placeholder);
+                }
+            }
+            ContentBlock::Text { .. }
+            | ContentBlock::ArtifactRef { .. }
+            | ContentBlock::Redacted { .. } => {
+                if let Some(formatted) = format_content_block_text(block) {
+                    text_parts.push(formatted);
                 }
             }
             ContentBlock::Reasoning { .. }
@@ -604,27 +612,9 @@ fn tool_results(message: &CanonicalMessage) -> impl Iterator<Item = &ToolResultB
 }
 
 fn join_text_blocks(blocks: &[ContentBlock]) -> String {
-    let mut parts = Vec::new();
-    for block in blocks {
-        match block {
-            ContentBlock::Text { text } => parts.push(text.clone()),
-            ContentBlock::ArtifactRef {
-                blob_ref,
-                media_type,
-                label,
-            } => {
-                let lbl = label.as_deref().unwrap_or("artifact");
-                parts.push(format!("[{lbl}: {media_type} ({blob_ref})]"));
-            }
-            ContentBlock::Redacted { reason, .. } => parts.push(format!("[redacted: {reason}]")),
-            ContentBlock::ImageRef {
-                blob_ref,
-                media_type,
-            } => parts.push(format!("[image_ref: {media_type} {blob_ref}]")),
-            ContentBlock::Reasoning { .. }
-            | ContentBlock::ToolCall(_)
-            | ContentBlock::ToolResult(_) => {}
-        }
-    }
-    parts.join("\n")
+    blocks
+        .iter()
+        .filter_map(format_content_block_text)
+        .collect::<Vec<_>>()
+        .join("\n")
 }

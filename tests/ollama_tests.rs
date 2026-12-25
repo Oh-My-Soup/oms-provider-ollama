@@ -807,6 +807,8 @@ async fn test_4b_upstream_error_text_is_scrubbed_and_bounded() {
         OllamaError::HttpStatus {
             status: 401,
             body_excerpt: "Incorrect API key provided: [REDACTED]. Check it.".to_owned(),
+            retryable: false,
+            retry_after: None,
         }
     );
 
@@ -822,6 +824,8 @@ async fn test_4b_upstream_error_text_is_scrubbed_and_bounded() {
             status: 403,
             body_excerpt: "rejected Authorization: Bearer [REDACTED], x-api-key: [REDACTED], api_key=[REDACTED]&mode=fast"
                 .to_owned(),
+            retryable: false,
+            retry_after: None,
         }
     );
 

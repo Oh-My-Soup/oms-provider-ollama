@@ -281,11 +281,19 @@ pub struct OllamaChatConfig {
     /// Optional runtime inference options (`num_ctx`, `temperature`, `num_predict`, etc.).
     #[serde(default)]
     pub options: OllamaRuntimeOptions,
-    /// Optional explicit Ollama `keep_alive` duration (e.g. `"30m"` or `"24h"`).
+    /// Optional explicit Ollama `keep_alive` duration (e.g. `"0"`, `"30m"`, or `"24h"`).
     ///
     /// Left unset by default so the server's `OLLAMA_KEEP_ALIVE` policy stays in effect.
+    /// Must be `"0"` or a Go duration string with explicit units (`ns`/`us`/`µs`/`ms`/`s`/`m`/`h`);
+    /// bare numbers without units (such as `"-1"` or `"3600"`) are rejected by [`Self::validate`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_alive: Option<String>,
+    /// Optional capability override indicating whether the configured model accepts multimodal
+    /// `images` payloads. When `Some(false)`, `ImageRef` blocks degrade to placeholder text even
+    /// when an [`oms_provider_support::ImagePayloadResolver`] is attached so text-only models
+    /// (such as `qwen3:32b`) never fail with HTTP 400 on historical images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
     /// Optional extra HTTP headers (sanitized against `host` / credential smuggling).
     #[serde(default)]
     pub custom_headers: BTreeMap<String, String>,
@@ -339,6 +347,7 @@ impl OllamaChatConfig {
             strip_thinking_history: false,
             options: OllamaRuntimeOptions::default(),
             keep_alive: None,
+            supports_vision: None,
             custom_headers: BTreeMap::new(),
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
@@ -408,9 +417,15 @@ impl OllamaChatConfig {
         self
     }
 
-    /// Set an explicit Ollama `keep_alive` duration override (e.g. `"30m"` or `"24h"`).
+    /// Set an explicit Ollama `keep_alive` duration override (e.g. `"0"`, `"30m"`, or `"24h"`).
     pub fn with_keep_alive(mut self, keep_alive: impl Into<String>) -> Self {
         self.keep_alive = Some(keep_alive.into());
+        self
+    }
+
+    /// Explicitly indicate whether the target model supports multimodal `images` payloads.
+    pub const fn with_supports_vision(mut self, supports_vision: bool) -> Self {
+        self.supports_vision = Some(supports_vision);
         self
     }
 
@@ -467,6 +482,9 @@ impl OllamaChatConfig {
                 "max_line_bytes must be greater than zero".to_owned(),
             ));
         }
+        if let Some(ref keep_alive) = self.keep_alive {
+            Self::validate_ollama_keep_alive(keep_alive)?;
+        }
         match &self.redirect_policy {
             RedirectPolicy::DenyAll | RedirectPolicy::SameOriginOnly => {}
             RedirectPolicy::AllowListedOrigins { .. } => {
@@ -479,17 +497,79 @@ impl OllamaChatConfig {
         Ok(())
     }
 
-    /// Returns `true` when `endpoint_url` targets a loopback address (`localhost`, `127.0.0.0/8`,
-    /// or `::1`).
-    pub(crate) fn is_local_endpoint(&self) -> bool {
+    /// Returns `true` ONLY when `endpoint_url` targets Ollama Cloud (`https://ollama.com` or a
+    /// subdomain thereof). Self-hosted local, LAN, and container Ollama servers return `false`.
+    pub(crate) fn is_ollama_cloud_endpoint(&self) -> bool {
         let Ok(parsed) = Url::parse(self.endpoint_url.trim()) else {
             return false;
         };
+        if !parsed.scheme().eq_ignore_ascii_case("https") {
+            return false;
+        }
         match parsed.host() {
-            Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-            Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
-            Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
-            None => false,
+            Some(url::Host::Domain(host)) => {
+                let lower = host.trim_end_matches('.').to_ascii_lowercase();
+                lower == "ollama.com" || lower.ends_with(".ollama.com")
+            }
+            Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) | None => false,
+        }
+    }
+
+    /// Validate an Ollama `/api/chat` `keep_alive` duration string.
+    ///
+    /// Accepts `"0"` (immediate unload) or one or more positive Go `time.ParseDuration` segments
+    /// (`ns`, `us`, `µs`, `μs`, `ms`, `s`, `m`, `h`), rejecting bare unitless numbers like `"-1"` or
+    /// `"3600"` that Ollama rejects with HTTP 400 `"missing unit in duration"`.
+    fn validate_ollama_keep_alive(raw: &str) -> Result<(), OllamaError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(OllamaError::InvalidConfig(
+                "keep_alive must not be empty".to_owned(),
+            ));
+        }
+        if trimmed == "0" {
+            return Ok(());
+        }
+        let mut rest = trimmed;
+        let mut parsed_segment = false;
+        while !rest.is_empty() {
+            let mut saw_digit = false;
+            let mut saw_dot = false;
+            let mut num_end = 0usize;
+            for (idx, ch) in rest.char_indices() {
+                if ch.is_ascii_digit() {
+                    saw_digit = true;
+                    num_end = idx + ch.len_utf8();
+                } else if ch == '.' && !saw_dot {
+                    saw_dot = true;
+                    num_end = idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if !saw_digit {
+                return Err(OllamaError::InvalidConfig(format!(
+                    "invalid keep_alive `{trimmed}`: expected \"0\" or positive duration with unit (e.g. \"30m\", \"24h\")"
+                )));
+            }
+            let after_num = rest.get(num_end..).unwrap_or("");
+            let unit = ["ns", "us", "µs", "μs", "ms", "s", "m", "h"]
+                .into_iter()
+                .find(|candidate| after_num.starts_with(candidate));
+            let Some(unit) = unit else {
+                return Err(OllamaError::InvalidConfig(format!(
+                    "invalid keep_alive `{trimmed}`: missing or unsupported duration unit (use ns/us/ms/s/m/h, or \"0\")"
+                )));
+            };
+            rest = after_num.get(unit.len()..).unwrap_or("");
+            parsed_segment = true;
+        }
+        if parsed_segment {
+            Ok(())
+        } else {
+            Err(OllamaError::InvalidConfig(format!(
+                "invalid keep_alive `{trimmed}`"
+            )))
         }
     }
 

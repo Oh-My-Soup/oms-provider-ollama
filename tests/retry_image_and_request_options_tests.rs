@@ -1207,7 +1207,7 @@ async fn multimodal_user_images_encode_as_ollama_raw_base64_array_over_http() {
 }
 
 #[tokio::test]
-async fn multimodal_image_encoding_rejects_invalid_mime_oversized_corrupt_and_missing_resolver() {
+async fn multimodal_image_encoding_degrades_unavailable_and_rejects_tampered_digests() {
     let cfg = OllamaChatConfig::new(
         None,
         "qwen2.5vl:7b",
@@ -1228,7 +1228,7 @@ async fn multimodal_image_encoding_rejects_invalid_mime_oversized_corrupt_and_mi
         )
     };
 
-    // 1. Invalid MIME types fail closed BEFORE invoking resolver or HTTP broker.
+    // 1. Disallowed/legacy MIME types degrade to placeholder text without calling the resolver.
     let too_large_stub = Arc::new(StubTooLargeResolver {
         reported_bytes: MAX_INLINE_IMAGE_BYTES + 1,
         calls: AtomicUsize::new(0),
@@ -1236,19 +1236,19 @@ async fn multimodal_image_encoding_rejects_invalid_mime_oversized_corrupt_and_mi
     for bad_mime in [
         "image/svg+xml",
         "text/html",
+        "application/octet-stream",
         "application/pdf",
         "image/png\r\nX-Injected: 1",
     ] {
-        let plan = image_plan(BlobRef::new("blob:bad-mime").unwrap(), bad_mime);
+        let bad_ref = BlobRef::new("blob:bad-mime").unwrap();
+        let plan = image_plan(bad_ref.clone(), bad_mime);
         let opts = EncodeOptions::new().with_image_resolver(too_large_stub.as_ref());
-        let err = encode_ollama_chat_request_with_options(&cfg, &plan, &opts).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                OllamaError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
-            ),
-            "expected UnsupportedMediaType for {bad_mime:?}, got {err:?}"
+        let encoded = encode_ollama_chat_request_with_options(&cfg, &plan, &opts).unwrap();
+        assert_eq!(
+            encoded.body["messages"][0]["content"],
+            format!("[image_ref: {bad_mime} {bad_ref}]")
         );
+        assert!(encoded.body["messages"][0].get("images").is_none());
     }
     assert_eq!(
         too_large_stub.calls.load(Ordering::SeqCst),
@@ -1256,71 +1256,81 @@ async fn multimodal_image_encoding_rejects_invalid_mime_oversized_corrupt_and_mi
         "resolver must not be consulted for disallowed MIME types"
     );
 
-    // 2. Oversized image payload reported by resolver fails closed with PayloadTooLarge.
-    let oversized_plan = image_plan(BlobRef::new("blob:oversized").unwrap(), "image/png");
+    // 2. Oversized image payload reported by resolver degrades to placeholder text.
+    let oversized_ref = BlobRef::new("blob:oversized").unwrap();
+    let oversized_plan = image_plan(oversized_ref.clone(), "image/png");
     let oversized_opts = EncodeOptions::new().with_image_resolver(too_large_stub.as_ref());
-    let oversized_err =
-        encode_ollama_chat_request_with_options(&cfg, &oversized_plan, &oversized_opts)
-            .unwrap_err();
+    let oversized_encoded =
+        encode_ollama_chat_request_with_options(&cfg, &oversized_plan, &oversized_opts).unwrap();
     assert_eq!(
-        oversized_err,
-        OllamaError::ImageEncode(ImageEncodeError::PayloadTooLarge {
-            byte_len: MAX_INLINE_IMAGE_BYTES + 1,
-            max_bytes: MAX_INLINE_IMAGE_BYTES,
-        })
+        oversized_encoded.body["messages"][0]["content"],
+        format!("[image_ref: image/png {oversized_ref}]")
+    );
+    assert!(
+        oversized_encoded.body["messages"][0]
+            .get("images")
+            .is_none()
     );
 
-    // 3. Oversized payload stored in InMemoryImagePayloadResolver (> 20 MiB) also fails closed.
+    // 3. Oversized (> 20 MiB), empty, and missing payloads degrade to placeholder text;
+    //    non-content-addressed refs and SHA-256 digest mismatches stay fail-closed.
     let mut mem_resolver = InMemoryImagePayloadResolver::new();
     let big_ref = BlobRef::new("blob:twenty-mib-plus-one").unwrap();
     mem_resolver.insert(big_ref.clone(), vec![0xAA; MAX_INLINE_IMAGE_BYTES + 1]);
     let empty_ref = BlobRef::new("blob:empty-img").unwrap();
     mem_resolver.insert(empty_ref.clone(), Vec::new());
+    let unhashed_ref = BlobRef::new("blob:unhashed-legacy").unwrap();
+    mem_resolver.insert(unhashed_ref.clone(), b"valid-png-bytes".to_vec());
     let wrong_digest = ContentDigest::sha256_of(b"expected-bytes");
     let corrupt_ref = BlobRef::new(format!("blob:{wrong_digest}")).unwrap();
     mem_resolver.insert(corrupt_ref.clone(), b"tampered-bytes".to_vec());
 
     let mem_opts = EncodeOptions::new().with_image_resolver(&mem_resolver);
-    assert!(matches!(
-        encode_ollama_chat_request_with_options(
-            &cfg,
-            &image_plan(big_ref, "image/webp"),
-            &mem_opts
-        ),
-        Err(OllamaError::ImageEncode(
-            ImageEncodeError::PayloadTooLarge {
-                max_bytes: MAX_INLINE_IMAGE_BYTES,
-                ..
-            }
-        ))
-    ));
+    let big_encoded = encode_ollama_chat_request_with_options(
+        &cfg,
+        &image_plan(big_ref.clone(), "image/webp"),
+        &mem_opts,
+    )
+    .unwrap();
+    assert_eq!(
+        big_encoded.body["messages"][0]["content"],
+        format!("[image_ref: image/webp {big_ref}]")
+    );
 
-    // 4. Empty payload fails closed.
-    assert!(matches!(
-        encode_ollama_chat_request_with_options(
-            &cfg,
-            &image_plan(empty_ref, "image/png"),
-            &mem_opts
-        ),
-        Err(OllamaError::ImageEncode(
-            ImageEncodeError::EmptyPayload { .. }
-        ))
-    ));
+    let empty_encoded = encode_ollama_chat_request_with_options(
+        &cfg,
+        &image_plan(empty_ref.clone(), "image/png"),
+        &mem_opts,
+    )
+    .unwrap();
+    assert_eq!(
+        empty_encoded.body["messages"][0]["content"],
+        format!("[image_ref: image/png {empty_ref}]")
+    );
 
-    // 5. Missing blob in resolver fails closed.
     let missing_ref = BlobRef::new("blob:absent-img").unwrap();
+    let missing_encoded = encode_ollama_chat_request_with_options(
+        &cfg,
+        &image_plan(missing_ref.clone(), "image/gif"),
+        &mem_opts,
+    )
+    .unwrap();
+    assert_eq!(
+        missing_encoded.body["messages"][0]["content"],
+        format!("[image_ref: image/gif {missing_ref}]")
+    );
+
     assert!(matches!(
         encode_ollama_chat_request_with_options(
             &cfg,
-            &image_plan(missing_ref, "image/gif"),
+            &image_plan(unhashed_ref, "image/png"),
             &mem_opts
         ),
         Err(OllamaError::ImageEncode(
-            ImageEncodeError::MissingPayload { .. }
+            ImageEncodeError::NotContentAddressed { .. }
         ))
     ));
 
-    // 6. Content-addressed digest mismatch fails closed.
     assert!(matches!(
         encode_ollama_chat_request_with_options(
             &cfg,
@@ -1331,9 +1341,33 @@ async fn multimodal_image_encoding_rejects_invalid_mime_oversized_corrupt_and_mi
             _
         )))
     ));
+}
 
-    // 7. Provider without ImagePayloadResolver configured falls back to placeholder text so
-    //    sessions with historical or tool-result images keep working without failing.
+#[tokio::test]
+async fn unconfigured_resolver_and_non_vision_model_emit_image_placeholders() {
+    let png_bytes = b"\x89PNG\r\n\x1a\nplaceholder-test".to_vec();
+    let png_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&png_bytes));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(png_ref.clone(), png_bytes);
+
+    let cfg = OllamaChatConfig::new(
+        None,
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-vision-fallback").unwrap(),
+    );
+    let plan = make_plan(
+        1,
+        "qwen3:32b",
+        vec![user_message(
+            1,
+            vec![ContentBlock::ImageRef {
+                blob_ref: png_ref.clone(),
+                media_type: "image/png".to_owned(),
+            }],
+        )],
+    );
+
+    // 1. Provider without ImagePayloadResolver emits placeholder text.
     let broker = Arc::new(ScriptedRetryBroker::default());
     broker.push_http(
         200,
@@ -1348,26 +1382,63 @@ async fn multimodal_image_encoding_rejects_invalid_mime_oversized_corrupt_and_mi
         Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
     )
     .unwrap();
-    let unresolved_ref = BlobRef::new("blob:no-resolver").unwrap();
-    let encoded_fallback = encode_ollama_chat_request_with_options(
-        &cfg,
-        &image_plan(unresolved_ref.clone(), "image/png"),
-        &EncodeOptions::new(),
-    )
-    .unwrap();
+    let encoded_fallback =
+        encode_ollama_chat_request_with_options(&cfg, &plan, &EncodeOptions::new()).unwrap();
     assert_eq!(
         encoded_fallback.body["messages"][0]["content"],
-        "[image_ref: image/png blob:no-resolver]"
+        format!("[image_ref: image/png {png_ref}]")
     );
     assert!(encoded_fallback.body["messages"][0].get("images").is_none());
 
     let (tx_unres, _rx_unres) = mpsc::channel(8);
     let fallback_turn = provider_no_resolver
-        .stream_turn_typed(image_plan(unresolved_ref, "image/png"), tx_unres)
+        .stream_turn_typed(plan.clone(), tx_unres)
         .await
         .unwrap();
     assert_eq!(fallback_turn.finish_reason, ProviderFinishReason::Stop);
     assert_eq!(broker.attempt_count(), 1);
+
+    // 2. Text-only model configured with `with_supports_vision(false)` skips resolver and emits
+    //    placeholder text even when an ImagePayloadResolver is attached.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_body = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let captured_srv = Arc::clone(&captured_body);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let req = read_http_request(&mut socket).await;
+        *captured_srv.lock().unwrap() = req.body;
+        write_http_response(
+            &mut socket,
+            "200 OK",
+            &[],
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"Text-only ok\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+        )
+        .await;
+    });
+    let text_only_cfg = OllamaChatConfig::new(
+        Some(&format!("http://{addr}")),
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-text-only").unwrap(),
+    )
+    .with_supports_vision(false);
+    let http_broker = Arc::new(ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap());
+    let text_only_provider = OllamaChatProvider::new(text_only_cfg, http_broker)
+        .unwrap()
+        .with_image_resolver(Arc::new(resolver));
+    let (tx_txt, _rx_txt) = mpsc::channel(8);
+    text_only_provider
+        .stream_turn_typed(plan, tx_txt)
+        .await
+        .unwrap();
+    server.await.unwrap();
+
+    let wire: Value = serde_json::from_slice(&captured_body.lock().unwrap()).unwrap();
+    assert_eq!(
+        wire["messages"][0]["content"],
+        format!("[image_ref: image/png {png_ref}]")
+    );
+    assert!(wire["messages"][0].get("images").is_none());
 }
 
 #[tokio::test]
@@ -1481,8 +1552,8 @@ async fn multimodal_tool_result_images_and_user_artifacts_encode_natively_with_f
         format!("Read ui.png (image/png)\n[image_ref: image/png {png_ref}]")
     );
 
-    // Invalid MIME in tool result fails closed when a resolver is attached.
-    let mut bad_plan = plan;
+    // Unsupported MIME in tool result degrades to placeholder text and omits `images`.
+    let mut bad_plan = plan.clone();
     bad_plan.messages[2].content = vec![ContentBlock::ToolResult(ToolResultBlock {
         logical_call_id: call_id,
         provider_call_id: None,
@@ -1491,7 +1562,7 @@ async fn multimodal_tool_result_images_and_user_artifacts_encode_natively_with_f
         outcome: ToolOutcome::Completed {
             output: ToolOutput {
                 content_blocks: vec![ContentBlock::ImageRef {
-                    blob_ref: png_ref,
+                    blob_ref: png_ref.clone(),
                     media_type: "image/svg+xml".to_owned(),
                 }],
                 details_json: Value::Null,
@@ -1500,15 +1571,31 @@ async fn multimodal_tool_result_images_and_user_artifacts_encode_natively_with_f
             },
         },
     })];
-    let err = encode_ollama_chat_request_with_options(
+    let degraded = encode_ollama_chat_request_with_options(
         &cfg,
         &bad_plan,
         &EncodeOptions::new().with_image_resolver(&resolver),
     )
+    .expect("unsupported MIME in tool result should degrade to placeholder");
+    let degraded_tool = &degraded.body["messages"][2];
+    assert!(degraded_tool.get("images").is_none());
+    assert_eq!(
+        degraded_tool["content"],
+        format!("[image_ref: image/svg+xml {png_ref}]")
+    );
+
+    // Tampered digest in tool result still fails closed even with a resolver attached.
+    let mut tampered_resolver = InMemoryImagePayloadResolver::default();
+    tampered_resolver.insert(png_ref.clone(), b"corrupted-bytes".to_vec());
+    let err = encode_ollama_chat_request_with_options(
+        &cfg,
+        &plan,
+        &EncodeOptions::new().with_image_resolver(&tampered_resolver),
+    )
     .unwrap_err();
     assert!(matches!(
         err,
-        OllamaError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
+        OllamaError::ImageEncode(ImageEncodeError::DigestMismatch { .. })
     ));
 }
 
@@ -1594,7 +1681,7 @@ fn projection_constraints_uses_shared_token_estimator_including_tools_and_tool_r
 // ============================================================================
 
 #[tokio::test]
-async fn stream_turn_with_options_encodes_sampling_params_and_cache_retention_over_http() {
+async fn stream_turn_with_options_encodes_sampling_params_and_omits_cache_retention_over_http() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
@@ -1755,7 +1842,250 @@ fn config_retry_policy_explicit_keep_alive_and_legacy_serde_compatibility() {
     let legacy_decoded: OllamaChatConfig = serde_json::from_value(legacy_val).unwrap();
     assert_eq!(legacy_decoded.retry_policy, RetryPolicy::default());
     assert_eq!(legacy_decoded.keep_alive, None);
+    assert_eq!(legacy_decoded.supports_vision, None);
     assert_eq!(legacy_decoded.options.stop, Vec::<String>::new());
+
+    // Valid unit durations and "0" pass validation; unitless integers like "-1" or "3600" fail.
+    for valid in ["0", "5m", "30s", "1h30m", "24h", "500ms"] {
+        assert!(cfg.clone().with_keep_alive(valid).validate().is_ok());
+    }
+    for invalid in ["", "   ", "-1", "3600", "-5m", "5d"] {
+        assert!(
+            matches!(
+                cfg.clone().with_keep_alive(invalid).validate(),
+                Err(OllamaError::InvalidConfig(_))
+            ),
+            "expected keep_alive `{invalid}` to fail validation"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_errors_convert_to_structured_sdk_provider_rejected_and_scope_500_retries_to_cloud() {
+    let fast_policy = RetryPolicy::default()
+        .with_max_attempts(2)
+        .with_base_delay(Duration::from_millis(5));
+
+    // 1. 429 with Retry-After -> SdkError::ProviderRejected { retryable: true, retry_after: Some(7s) }.
+    let broker_429 = Arc::new(ScriptedRetryBroker::default());
+    broker_429.push_http(
+        429,
+        &[("Retry-After", "7")],
+        vec![Ok(b"{\"error\":\"too many requests\"}".to_vec())],
+    );
+    let prov_429 = OllamaChatProvider::new(
+        OllamaChatConfig::new(
+            None,
+            "qwen3:32b",
+            ProviderAccountAffinity::new("acct-pr-429").unwrap(),
+        )
+        .with_retry_policy(RetryPolicy::no_retry()),
+        Arc::clone(&broker_429) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap();
+    let (tx1, _rx1) = mpsc::channel(4);
+    let err1 = Provider::stream_turn(&prov_429, simple_user_plan("429"), tx1)
+        .await
+        .expect_err("429 must return ProviderRejected");
+    assert!(matches!(
+        err1,
+        SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: Some(delay),
+            context_overflow: false,
+            ..
+        } if delay == Duration::from_secs(7)
+    ));
+
+    // 2. Exhausted 503 -> SdkError::ProviderRejected { status: 503, retryable: true }.
+    let broker_503 = Arc::new(ScriptedRetryBroker::default());
+    broker_503.push_http(503, &[], vec![Ok(b"{\"error\":\"queue full\"}".to_vec())]);
+    broker_503.push_http(503, &[], vec![Ok(b"{\"error\":\"queue full\"}".to_vec())]);
+    let prov_503 = OllamaChatProvider::new(
+        OllamaChatConfig::new(
+            None,
+            "qwen3:32b",
+            ProviderAccountAffinity::new("acct-pr-503").unwrap(),
+        )
+        .with_retry_policy(fast_policy),
+        Arc::clone(&broker_503) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap();
+    let (tx2, _rx2) = mpsc::channel(4);
+    let err2 = Provider::stream_turn(&prov_503, simple_user_plan("503"), tx2)
+        .await
+        .expect_err("503 must return ProviderRejected");
+    assert_eq!(broker_503.attempt_count(), 2);
+    assert!(matches!(
+        err2,
+        SdkError::ProviderRejected {
+            status: 503,
+            retryable: true,
+            retry_after: None,
+            context_overflow: false,
+            ..
+        }
+    ));
+
+    // 3. HTTP 400 context overflow -> SdkError::ProviderRejected { context_overflow: true }.
+    let broker_400 = Arc::new(ScriptedRetryBroker::default());
+    broker_400.push_http(
+        400,
+        &[],
+        vec![Ok(
+            b"{\"error\":\"prompt exceeds the context length limit\"}".to_vec(),
+        )],
+    );
+    let prov_400 = OllamaChatProvider::new(
+        OllamaChatConfig::new(
+            None,
+            "qwen3:32b",
+            ProviderAccountAffinity::new("acct-pr-400").unwrap(),
+        )
+        .with_retry_policy(fast_policy),
+        Arc::clone(&broker_400) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap();
+    let (tx3, _rx3) = mpsc::channel(4);
+    let err3 = Provider::stream_turn(&prov_400, simple_user_plan("400 overflow"), tx3)
+        .await
+        .expect_err("400 overflow must return ProviderRejected");
+    assert_eq!(broker_400.attempt_count(), 1);
+    assert!(matches!(
+        err3,
+        SdkError::ProviderRejected {
+            status: 400,
+            retryable: false,
+            retry_after: None,
+            context_overflow: true,
+            ..
+        }
+    ));
+
+    // 4. LAN self-hosted HTTP 500 (non-loopback, non-ollama.com) fails immediately with retryable: false.
+    let broker_lan = Arc::new(ScriptedRetryBroker::default());
+    broker_lan.push_http(
+        500,
+        &[],
+        vec![Ok(b"{\"error\":\"llama runner terminated\"}".to_vec())],
+    );
+    broker_lan.push_http(
+        200,
+        &[],
+        vec![Ok(
+            b"{\"message\":{\"role\":\"assistant\",\"content\":\"never\"},\"done\":true}\n"
+                .to_vec(),
+        )],
+    );
+    let prov_lan = OllamaChatProvider::new(
+        OllamaChatConfig::new(
+            Some("http://192.168.1.5:11434"),
+            "qwen3:32b",
+            ProviderAccountAffinity::new("acct-lan-500").unwrap(),
+        )
+        .with_retry_policy(fast_policy),
+        Arc::clone(&broker_lan) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap();
+    let (tx4, _rx4) = mpsc::channel(4);
+    let err4 = Provider::stream_turn(&prov_lan, simple_user_plan("lan 500"), tx4)
+        .await
+        .expect_err("LAN 500 must fail without retrying");
+    assert_eq!(broker_lan.attempt_count(), 1);
+    assert!(matches!(
+        err4,
+        SdkError::ProviderRejected {
+            status: 500,
+            retryable: false,
+            retry_after: None,
+            context_overflow: false,
+            ..
+        }
+    ));
+
+    // 5. Ollama Cloud (`https://ollama.com`) HTTP 500 retries cleanly and succeeds.
+    let broker_cloud = Arc::new(ScriptedRetryBroker::default());
+    broker_cloud.push_http(
+        500,
+        &[],
+        vec![Ok(b"{\"error\":\"transient gateway failure\"}".to_vec())],
+    );
+    broker_cloud.push_http(
+        200,
+        &[],
+        vec![Ok(
+            b"{\"message\":{\"role\":\"assistant\",\"content\":\"Cloud recovered\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                .to_vec(),
+        )],
+    );
+    let prov_cloud = OllamaChatProvider::new(
+        OllamaChatConfig::new(
+            Some("https://ollama.com"),
+            "qwen3:32b",
+            ProviderAccountAffinity::new("acct-cloud-500").unwrap(),
+        )
+        .with_retry_policy(fast_policy),
+        Arc::clone(&broker_cloud) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap();
+    let (tx5, _rx5) = mpsc::channel(8);
+    let ok_cloud = Provider::stream_turn(&prov_cloud, simple_user_plan("cloud 500"), tx5)
+        .await
+        .expect("https://ollama.com 500 must retry and recover");
+    assert_eq!(broker_cloud.attempt_count(), 2);
+    assert_eq!(
+        ok_cloud.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Cloud recovered".to_owned()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn request_acknowledged_emits_on_first_record_and_survives_mid_stream_disconnect_after_tool_call()
+ {
+    let broker = Arc::new(ScriptedRetryBroker::default());
+    broker.push_http(
+        200,
+        &[],
+        vec![
+            Ok(
+                b"{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}}]},\"done\":false}\n"
+                    .to_vec(),
+            ),
+            Err(SdkError::connection_lost("socket dropped after tool_call record")),
+        ],
+    );
+    let provider = OllamaChatProvider::new(
+        OllamaChatConfig::new(
+            None,
+            "qwen3:32b",
+            ProviderAccountAffinity::new("acct-ack-tool").unwrap(),
+        )
+        .with_retry_policy(RetryPolicy::no_retry()),
+        Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::channel(16);
+    let err = provider
+        .stream_turn_typed(simple_user_plan("tool call then disconnect"), tx)
+        .await
+        .expect_err("mid-stream disconnect must fail");
+    let events = drain_events(rx).await;
+
+    assert!(matches!(
+        err,
+        OllamaError::Broker(SdkError::ConnectionLost(_))
+    ));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+            .count(),
+        1,
+        "RequestAcknowledged must fire immediately on the first NDJSON record"
+    );
 }
 
 #[tokio::test]

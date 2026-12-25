@@ -16,17 +16,18 @@
 //! - **Pre-Delta Transient HTTP & Empty-Completion Retry (`provider.rs`)**:
 //!   Wraps pre-delta turns in [`oms_provider_support::execute_pre_delta_with_retry`] with a
 //!   bounded [`RetryPolicy`] honoring transient HTTP statuses (`408`/`424`/`429`/`502`/`503`/
-//!   `504`/`529`, plus `500` on remote endpoints) and `Retry-After` strictly before any assistant
-//!   delta is emitted (`R9`, `R13`), plus safe benign empty-completion retry via
-//!   [`oms_provider_support::evaluate_empty_completion_retry`]. Request timeouts (`TimedOut`) are
-//!   not retried so long model loads are never restarted.
+//!   `504`/`529`, plus `500` on `https://ollama.com`) and `Retry-After` strictly before any
+//!   assistant delta is emitted (`R9`, `R13`), plus safe benign empty-completion retry via
+//!   [`oms_provider_support::is_benign_empty_completion`]. Request timeouts (`TimedOut`) and
+//!   HTTP `500` from local/self-hosted servers are not retried so model loads are never restarted.
 //! - **Multimodal `ImageRef` & `ModelRequestOptions` (`encode.rs`, `config.rs`)**:
 //!   Resolves canonical `ContentBlock::ImageRef` blocks in both user and tool-result messages
 //!   through [`ImagePayloadResolver`] into Ollama's native `message.images` raw-base64 array
-//!   (falling back to `[image_ref: ...]` placeholder text when no resolver is configured, and
-//!   failing closed on disallowed MIME types or oversized/empty/corrupt payloads when resolving)
-//!   and implements [`oms_sdk::Provider::stream_turn_with_options`] mapping `SamplingParams`
-//!   (`temperature`, `top_p`, `top_k`, `max_output_tokens` -> `num_predict`,
+//!   (falling back to `[image_ref: ...]` placeholder text when no resolver is configured, when
+//!   vision is disabled on the config, or when an image has an unsupported MIME type or is
+//!   empty/missing/oversized, while failing closed on non-content-addressed refs and digest
+//!   mismatches) and implements [`oms_sdk::Provider::stream_turn_with_options`] mapping
+//!   `SamplingParams` (`temperature`, `top_p`, `top_k`, `max_output_tokens` -> `num_predict`,
 //!   `stop_sequences` -> `stop`).
 //! - **RFC-0001 B4 & B5 Enforcement**: Leaves the native call ID empty when Ollama omits it and
 //!   sends tool results in the order of their calls, rejects duplicate/empty
@@ -56,7 +57,6 @@ pub use encode::{
     ImagePayloadLookup, ImagePayloadResolver, InMemoryContributionResolver,
     InMemoryImagePayloadResolver, compute_projection_digest, effective_model,
     encode_ollama_chat_request, encode_ollama_chat_request_with_options, encode_ollama_tool,
-    encode_tool_outcome,
 };
 pub use error::{MalformedCorrelationKind, OllamaError};
 pub use parse::{

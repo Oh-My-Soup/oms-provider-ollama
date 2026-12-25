@@ -11,10 +11,10 @@ use oms_contracts::{
 };
 use oms_provider_support::{
     ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
-    ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome, classify_http_response,
-    estimate_plan_tokens, execute_pre_delta_with_retry, is_benign_empty_completion,
-    is_retryable_sdk_error, parse_error_json, scrub_error_message, scrub_raw_body_excerpt,
-    sleep_or_receiver_closed,
+    ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome, TurnAckTracker,
+    classify_http_response, estimate_plan_tokens, execute_pre_delta_with_retry,
+    is_benign_empty_completion, is_retryable_sdk_error, parse_error_json, scrub_error_message,
+    scrub_raw_body_excerpt, sleep_or_receiver_closed,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -88,6 +88,11 @@ impl OllamaChatProvider {
 
     /// Attach an [`ImagePayloadResolver`] used to resolve canonical `ContentBlock::ImageRef`
     /// blocks into Ollama's native `message.images` raw-base64 array.
+    ///
+    /// Text-only Ollama models (such as `qwen3:32b`) return HTTP 400 when `images` is sent;
+    /// callers should either attach a resolver only for vision-capable models or set
+    /// [`OllamaChatConfig::with_supports_vision`]`(false)` so `ImageRef` blocks stay as
+    /// `[image_ref: ...]` placeholder text.
     pub fn with_image_resolver(mut self, resolver: Arc<dyn ImagePayloadResolver>) -> Self {
         self.image_resolver = Some(resolver);
         self
@@ -206,8 +211,8 @@ impl OllamaChatProvider {
     /// Execute a streaming Ollama `/api/chat` turn returning strongly typed [`OllamaError`].
     ///
     /// Events are sent line by line as the response arrives. Transient pre-delta HTTP errors
-    /// (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`) and benign empty completions retry
-    /// strictly before any assistant delta is emitted (`R9`, `R13`).
+    /// (`408`/`424`/`429`/`502`/`503`/`504`/`529`, plus `500` on `https://ollama.com`) and
+    /// benign empty completions retry strictly before any assistant delta is emitted (`R9`, `R13`).
     pub async fn stream_turn_typed(
         &self,
         plan: ProviderRequestPlan,
@@ -236,14 +241,17 @@ impl OllamaChatProvider {
         if let Some(ref resolver) = self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
-        if let Some(ref resolver) = self.image_resolver {
-            encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+        if self.config.supports_vision != Some(false) {
+            if let Some(ref resolver) = self.image_resolver {
+                encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+            }
         }
 
         let encoded = encode_ollama_chat_request_with_options(&self.config, &plan, &encode_opts)?;
         let retry_policy = self.config.retry_policy;
         let cancel = CancelSignal::never();
         let turn_id = plan.turn_id;
+        let ack_tracker = TurnAckTracker::new();
 
         let outcome = execute_pre_delta_with_retry(
             &retry_policy,
@@ -253,8 +261,9 @@ impl OllamaChatProvider {
             |_attempt| {
                 let encoded = &encoded;
                 let event_tx = &event_tx;
+                let ack_tracker = ack_tracker.clone();
                 async move {
-                    self.execute_single_attempt(turn_id, encoded, event_tx)
+                    self.execute_single_attempt(turn_id, encoded, event_tx, ack_tracker)
                         .await
                 }
             },
@@ -267,7 +276,9 @@ impl OllamaChatProvider {
             PreDeltaRetryError::Attempt(error) => error,
         })?;
 
-        outcome.commit(self.clock.now_unix_ms(), &event_tx).await
+        outcome
+            .commit(self.clock.now_unix_ms(), &event_tx, &ack_tracker)
+            .await
     }
 
     async fn execute_single_attempt(
@@ -275,6 +286,7 @@ impl OllamaChatProvider {
         turn_id: TurnId,
         encoded: &EncodedOllamaRequest,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        ack_tracker: TurnAckTracker,
     ) -> PreDeltaAttemptOutcome<ParsedTurnOutcome, OllamaError> {
         if event_tx.is_closed() {
             return PreDeltaAttemptOutcome::FatalError(OllamaError::StreamReceiverClosed);
@@ -296,25 +308,36 @@ impl OllamaChatProvider {
                 classify_http_response(status, &stream_resp.headers, self.clock.now_unix_ms());
             let body_excerpt =
                 parse_http_error_excerpt(&ResponseBody::new(stream_resp).read_error_body().await);
-            let error = OllamaError::HttpStatus {
-                status,
-                body_excerpt,
-            };
-            // Local Ollama returns 500 for unknown scheduler failures (including model loader
-            // crashes) and 503 when the queue is full; avoid re-loading a crashing model locally.
-            if status == 500 && self.config.is_local_endpoint() {
-                return PreDeltaAttemptOutcome::FatalError(error);
+            // Self-hosted Ollama (loopback, LAN, or container) returns 500 for model loader
+            // crashes and internal scheduler failures; only retry 500 against Ollama Cloud.
+            if status == 500 && !self.config.is_ollama_cloud_endpoint() {
+                return PreDeltaAttemptOutcome::FatalError(OllamaError::HttpStatus {
+                    status,
+                    body_excerpt,
+                    retryable: false,
+                    retry_after: None,
+                });
             }
             return match outcome {
                 RetryableHttpOutcome::Retryable { retry_after, .. } => {
                     PreDeltaAttemptOutcome::RetryableError {
-                        error,
+                        error: OllamaError::HttpStatus {
+                            status,
+                            body_excerpt,
+                            retryable: true,
+                            retry_after,
+                        },
                         emitted_any_delta: false,
                         retry_after,
                     }
                 }
                 RetryableHttpOutcome::Success | RetryableHttpOutcome::NonRetryable { .. } => {
-                    PreDeltaAttemptOutcome::FatalError(error)
+                    PreDeltaAttemptOutcome::FatalError(OllamaError::HttpStatus {
+                        status,
+                        body_excerpt,
+                        retryable: false,
+                        retry_after: None,
+                    })
                 }
             };
         }
@@ -335,6 +358,7 @@ impl OllamaChatProvider {
             self.thinking_callback.as_ref(),
             event_tx,
             self.replay_store.as_deref(),
+            ack_tracker,
         );
 
         loop {

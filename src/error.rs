@@ -1,6 +1,6 @@
 //! Error definitions for `oms-provider-ollama` (RFC-0001 v5 §4.4 Slot 1, R19, B4, B5).
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{ImageEncodeError, LogicalCallIdsExhausted, UnresolvedContribution};
@@ -48,7 +48,12 @@ pub enum OllamaError {
 
     /// HTTP credential broker returned a non-2xx status code.
     #[error("Ollama HTTP error {status}: {body_excerpt}")]
-    HttpStatus { status: u16, body_excerpt: String },
+    HttpStatus {
+        status: u16,
+        body_excerpt: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
+    },
 
     /// Ollama emitted a top-level NDJSON `{"error": "..."}` record or an invalid load stop.
     #[error("Ollama stream error: {message}")]
@@ -110,11 +115,50 @@ impl From<OllamaError> for SdkError {
             OllamaError::Broker(sdk_err) => sdk_err,
             OllamaError::Contract(contract_err) => Self::Contract(contract_err),
             OllamaError::InvalidConfig(msg) => Self::InvalidArgument(msg),
-            OllamaError::ImageEncode(img_err) => Self::InvalidArgument(img_err.to_string()),
+            OllamaError::HttpStatus {
+                status,
+                ref body_excerpt,
+                retryable,
+                retry_after,
+            } => {
+                let context_overflow = status == 400 && is_ollama_context_overflow(body_excerpt);
+                Self::ProviderRejected {
+                    status,
+                    retryable,
+                    retry_after,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            OllamaError::ImageEncode(img_err) => match img_err {
+                ImageEncodeError::UnsupportedMediaType { .. }
+                | ImageEncodeError::EmptyPayload { .. }
+                | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::NotContentAddressed { .. } => {
+                    Self::InvalidArgument(img_err.to_string())
+                }
+                ImageEncodeError::MissingPayload { .. } => Self::NotFound(img_err.to_string()),
+                ImageEncodeError::DigestMismatch(_) => Self::Internal(img_err.to_string()),
+            },
             OllamaError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
-            other => Self::Internal(other.to_string()),
+            OllamaError::MalformedNativeCorrelation { .. }
+            | OllamaError::ProviderStreamError { .. }
+            | OllamaError::LineLimitExceeded { .. }
+            | OllamaError::MalformedResponse(_)
+            | OllamaError::IdOverflow(_)
+            | OllamaError::UnresolvedContribution(_)
+            | OllamaError::Json(_) => Self::Internal(err.to_string()),
         }
     }
+}
+
+fn is_ollama_context_overflow(body_excerpt: &str) -> bool {
+    let lower = body_excerpt.to_ascii_lowercase();
+    lower.contains("context length")
+        || lower.contains("exceeds the context")
+        || lower.contains("maximum context")
+        || lower.contains("prompt is too long")
+        || lower.contains("too many tokens")
 }

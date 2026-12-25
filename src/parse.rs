@@ -192,7 +192,14 @@ pub async fn parse_ollama_ndjson_chunks<'a, I>(
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
-    let mut parser = OllamaNdjsonParser::new(ctx, call_ids, thinking_callback, event_tx, None);
+    let mut parser = OllamaNdjsonParser::new(
+        ctx,
+        call_ids,
+        thinking_callback,
+        event_tx,
+        None,
+        oms_provider_support::TurnAckTracker::new(),
+    );
     for chunk in chunks {
         parser.push(chunk).await?;
     }
@@ -208,24 +215,27 @@ pub(crate) enum ParsedTurnOutcome {
 }
 
 impl ParsedTurnOutcome {
-    /// Emit deferred lifecycle events (`RequestAcknowledged`, `UsageUpdate`, `Completed`)
-    /// once the retry loop decides to accept an empty turn result.
+    /// Emit deferred lifecycle events (`RequestAcknowledged` if not yet sent, `UsageUpdate`,
+    /// `Completed`) once the retry loop decides to accept an empty turn result.
     pub(crate) async fn commit(
         self,
         acknowledged_at_unix_ms: u64,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        ack_tracker: &oms_provider_support::TurnAckTracker,
     ) -> Result<ProviderTurnResult, OllamaError> {
         match self {
             Self::Delivered(result) => Ok(result),
             Self::Empty(result) => {
-                send_event(
-                    event_tx,
-                    ProviderEvent::RequestAcknowledged {
-                        response_id: None,
-                        acknowledged_at_unix_ms,
-                    },
-                )
-                .await?;
+                if ack_tracker.claim_first() {
+                    send_event(
+                        event_tx,
+                        ProviderEvent::RequestAcknowledged {
+                            response_id: None,
+                            acknowledged_at_unix_ms,
+                        },
+                    )
+                    .await?;
+                }
                 send_event(event_tx, ProviderEvent::UsageUpdate(result.usage)).await?;
                 send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
                 Ok(result)
@@ -241,6 +251,7 @@ pub(crate) struct OllamaNdjsonParser<'a> {
     thinking_callback: Option<&'a ThinkingCallback>,
     event_tx: &'a mpsc::Sender<ProviderEvent>,
     replay_store: Option<&'a dyn ReplayPayloadStore>,
+    ack_tracker: oms_provider_support::TurnAckTracker,
     framer: NdjsonLineFramer,
     state: OllamaStreamState,
 }
@@ -252,6 +263,7 @@ impl<'a> OllamaNdjsonParser<'a> {
         thinking_callback: Option<&'a ThinkingCallback>,
         event_tx: &'a mpsc::Sender<ProviderEvent>,
         replay_store: Option<&'a dyn ReplayPayloadStore>,
+        ack_tracker: oms_provider_support::TurnAckTracker,
     ) -> Self {
         Self {
             ctx,
@@ -259,6 +271,7 @@ impl<'a> OllamaNdjsonParser<'a> {
             thinking_callback,
             event_tx,
             replay_store,
+            ack_tracker,
             framer: NdjsonLineFramer::new(ctx.max_line_bytes),
             state: OllamaStreamState::default(),
         }
@@ -290,6 +303,7 @@ impl<'a> OllamaNdjsonParser<'a> {
                 self.thinking_callback,
                 self.event_tx,
                 self.replay_store,
+                &self.ack_tracker,
             )
             .await
     }
@@ -298,13 +312,20 @@ impl<'a> OllamaNdjsonParser<'a> {
     pub(crate) async fn finish(self) -> Result<ProviderTurnResult, OllamaError> {
         let now_unix_ms = self.ctx.now_unix_ms;
         let event_tx = self.event_tx;
+        let ack_tracker = self.ack_tracker.clone();
         let outcome = self.finish_outcome().await?;
-        outcome.commit(now_unix_ms, event_tx).await
+        outcome.commit(now_unix_ms, event_tx, &ack_tracker).await
     }
 
     async fn handle_line(&mut self, line: &str) -> Result<(), OllamaError> {
         self.state
-            .handle_line(line, self.ctx, self.thinking_callback, self.event_tx)
+            .handle_line(
+                line,
+                self.ctx,
+                self.thinking_callback,
+                self.event_tx,
+                &self.ack_tracker,
+            )
             .await
     }
 }
@@ -323,12 +344,11 @@ struct OllamaStreamState {
 
 impl OllamaStreamState {
     async fn ensure_acknowledged(
-        &mut self,
         ctx: &ParseContext,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        ack_tracker: &oms_provider_support::TurnAckTracker,
     ) -> Result<(), OllamaError> {
-        if !self.emitted_any_delta {
-            self.emitted_any_delta = true;
+        if ack_tracker.claim_first() {
             send_event(
                 event_tx,
                 ProviderEvent::RequestAcknowledged {
@@ -347,6 +367,7 @@ impl OllamaStreamState {
         ctx: &ParseContext,
         thinking_callback: Option<&ThinkingCallback>,
         event_tx: &mpsc::Sender<ProviderEvent>,
+        ack_tracker: &oms_provider_support::TurnAckTracker,
     ) -> Result<(), OllamaError> {
         let record: Value = serde_json::from_str(line).map_err(|error| {
             OllamaError::MalformedResponse(format!("invalid JSON in Ollama NDJSON line: {error}"))
@@ -368,10 +389,14 @@ impl OllamaStreamState {
             }
         }
 
+        // Emit RequestAcknowledged immediately on the first valid non-error record (at most once
+        // across all retry attempts of a turn) so pre-delta disconnects or tool-call aborts still
+        // record Acknowledged rather than DeliveryUnknown.
+        Self::ensure_acknowledged(ctx, event_tx, ack_tracker).await?;
+
         if let Some(message) = obj.get("message").and_then(Value::as_object) {
             if let Some(thinking) = message.get("thinking").and_then(Value::as_str) {
                 if !thinking.is_empty() {
-                    self.ensure_acknowledged(ctx, event_tx).await?;
                     self.emit_thinking(thinking, thinking_callback, event_tx)
                         .await?;
                 }
@@ -381,12 +406,10 @@ impl OllamaStreamState {
                 if !content.is_empty() {
                     let split = self.think_splitter.push(content);
                     if !split.thinking_delta.is_empty() {
-                        self.ensure_acknowledged(ctx, event_tx).await?;
                         self.emit_thinking(&split.thinking_delta, thinking_callback, event_tx)
                             .await?;
                     }
                     if !split.text_delta.is_empty() {
-                        self.ensure_acknowledged(ctx, event_tx).await?;
                         self.text_buf.push_str(&split.text_delta);
                         self.emitted_any_delta = true;
                         send_event(
@@ -460,6 +483,7 @@ impl OllamaStreamState {
         thinking_callback: Option<&ThinkingCallback>,
         event_tx: &mpsc::Sender<ProviderEvent>,
         replay_store: Option<&dyn ReplayPayloadStore>,
+        ack_tracker: &oms_provider_support::TurnAckTracker,
     ) -> Result<ParsedTurnOutcome, OllamaError> {
         if !self.saw_done {
             return Err(OllamaError::MalformedResponse(
@@ -471,12 +495,12 @@ impl OllamaStreamState {
         // Flush any held-back bytes from the inline `<think>` splitter.
         let tail = self.think_splitter.finish();
         if !tail.thinking_delta.is_empty() {
-            self.ensure_acknowledged(ctx, event_tx).await?;
+            Self::ensure_acknowledged(ctx, event_tx, ack_tracker).await?;
             self.emit_thinking(&tail.thinking_delta, thinking_callback, event_tx)
                 .await?;
         }
         if !tail.text_delta.is_empty() {
-            self.ensure_acknowledged(ctx, event_tx).await?;
+            Self::ensure_acknowledged(ctx, event_tx, ack_tracker).await?;
             self.text_buf.push_str(&tail.text_delta);
             self.emitted_any_delta = true;
             send_event(
@@ -582,7 +606,7 @@ impl OllamaStreamState {
             return Ok(ParsedTurnOutcome::Empty(result));
         }
 
-        self.ensure_acknowledged(ctx, event_tx).await?;
+        Self::ensure_acknowledged(ctx, event_tx, ack_tracker).await?;
         send_event(event_tx, ProviderEvent::UsageUpdate(self.usage)).await?;
 
         // Phase 2: Build canonical assistant_content and emit ToolCallProposed events.
