@@ -14,7 +14,7 @@
 //!   `ProviderEvent::ReasoningDelta` + optional [`ThinkingCallback`], and accepts both
 //!   object and stringified JSON `tool_calls[].function.arguments`.
 //! - **Pre-Delta Transient HTTP & Empty-Completion Retry (`provider.rs`)**:
-//!   Wraps pre-delta turns in [`oms_provider_support::execute_pre_delta_with_retry`] with a
+//!   Wraps pre-delta turns in [`oms_provider_support::run_pre_delta_turn`] with a
 //!   bounded [`RetryPolicy`] honoring transient HTTP statuses (`408`/`424`/`429`/`502`/`503`/
 //!   `504`/`529`, plus `500` on `https://ollama.com`) and `Retry-After` strictly before any
 //!   assistant delta is emitted (`R9`, `R13`), plus safe benign empty-completion retry via

@@ -10,11 +10,11 @@ use oms_contracts::{
     ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult, TurnId,
 };
 use oms_provider_support::{
-    ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
-    ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome, TurnAckTracker,
-    classify_http_response, estimate_plan_tokens, execute_pre_delta_with_retry,
-    is_benign_empty_completion, is_retryable_sdk_error, parse_error_json, scrub_error_message,
-    scrub_raw_body_excerpt, sleep_or_receiver_closed,
+    ImagePayloadResolver, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError,
+    ProjectionOutline, ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome,
+    TokioRetrySleeper, TurnAckTracker, classify_http_response, estimate_plan_tokens,
+    is_benign_empty_completion, is_retryable_sdk_error, parse_error_json, run_pre_delta_turn,
+    scrub_error_message, scrub_raw_body_excerpt,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -29,7 +29,7 @@ use crate::{
         encode_ollama_chat_request_with_options,
     },
     error::OllamaError,
-    parse::{OllamaNdjsonParser, ParseContext, ParsedTurnOutcome},
+    parse::{OllamaNdjsonParser, ParseContext},
 };
 
 /// Native Ollama `/api/chat` NDJSON provider (OMS v2 Slot 1).
@@ -241,44 +241,30 @@ impl OllamaChatProvider {
         if let Some(ref resolver) = self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
-        if self.config.supports_vision != Some(false) {
-            if let Some(ref resolver) = self.image_resolver {
-                encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
-            }
+        if let Some(ref resolver) = self.image_resolver {
+            encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
         }
 
         let encoded = encode_ollama_chat_request_with_options(&self.config, &plan, &encode_opts)?;
-        let retry_policy = self.config.retry_policy;
-        let cancel = CancelSignal::never();
-        let turn_id = plan.turn_id;
-        let ack_tracker = TurnAckTracker::new();
 
-        let outcome = execute_pre_delta_with_retry(
-            &retry_policy,
-            &cancel,
+        run_pre_delta_turn(
+            &self.config.retry_policy,
+            &CancelSignal::never(),
             self.clock.as_ref(),
-            |delay| sleep_or_receiver_closed(delay, event_tx.clone()),
-            |_attempt| {
-                let encoded = &encoded;
-                let event_tx = &event_tx;
-                let ack_tracker = ack_tracker.clone();
-                async move {
-                    self.execute_single_attempt(turn_id, encoded, event_tx, ack_tracker)
-                        .await
+            &TokioRetrySleeper,
+            &event_tx,
+            |retry_error| match retry_error {
+                PreDeltaRetryError::Cancelled => {
+                    OllamaError::Broker(SdkError::Cancelled("provider turn cancelled".to_owned()))
                 }
+                PreDeltaRetryError::Attempt(error) => error,
+            },
+            OllamaError::from,
+            |_attempt, ack_tracker| {
+                self.execute_single_attempt(plan.turn_id, &encoded, &event_tx, ack_tracker)
             },
         )
         .await
-        .map_err(|retry_error| match retry_error {
-            PreDeltaRetryError::Cancelled => {
-                OllamaError::Broker(SdkError::Cancelled("provider turn cancelled".to_owned()))
-            }
-            PreDeltaRetryError::Attempt(error) => error,
-        })?;
-
-        outcome
-            .commit(self.clock.now_unix_ms(), &event_tx, &ack_tracker)
-            .await
     }
 
     async fn execute_single_attempt(
@@ -287,7 +273,7 @@ impl OllamaChatProvider {
         encoded: &EncodedOllamaRequest,
         event_tx: &mpsc::Sender<ProviderEvent>,
         ack_tracker: TurnAckTracker,
-    ) -> PreDeltaAttemptOutcome<ParsedTurnOutcome, OllamaError> {
+    ) -> PreDeltaAttemptOutcome<PendingTurnCommit, OllamaError> {
         if event_tx.is_closed() {
             return PreDeltaAttemptOutcome::FatalError(OllamaError::StreamReceiverClosed);
         }
@@ -375,26 +361,19 @@ impl OllamaChatProvider {
             }
         }
 
-        let parsed = match parser.finish_outcome().await {
-            Ok(parsed) => parsed,
+        let commit = match parser.finish_outcome().await {
+            Ok(commit) => commit,
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
 
-        match parsed {
-            ParsedTurnOutcome::Delivered(result) => {
-                PreDeltaAttemptOutcome::Completed(ParsedTurnOutcome::Delivered(result))
-            }
-            ParsedTurnOutcome::Empty(result) => {
-                if is_benign_empty_completion(&result, false) {
-                    PreDeltaAttemptOutcome::EmptyCompletion {
-                        emitted_any_delta: false,
-                        result: ParsedTurnOutcome::Empty(result),
-                    }
-                } else {
-                    PreDeltaAttemptOutcome::Completed(ParsedTurnOutcome::Empty(result))
-                }
-            }
+        // Only a reply without any output has staged events. Another one was already sent.
+        if !commit.staged_events.is_empty() && is_benign_empty_completion(&commit.result, false) {
+            return PreDeltaAttemptOutcome::EmptyCompletion {
+                result: commit,
+                emitted_any_delta: false,
+            };
         }
+        PreDeltaAttemptOutcome::Completed(commit)
     }
 }
 
@@ -435,7 +414,7 @@ impl Provider for OllamaChatProvider {
 fn classify_broker_error(
     sdk_err: SdkError,
     emitted_any_delta: bool,
-) -> PreDeltaAttemptOutcome<ParsedTurnOutcome, OllamaError> {
+) -> PreDeltaAttemptOutcome<PendingTurnCommit, OllamaError> {
     if is_retryable_sdk_error(&sdk_err) {
         let retry_after = match &sdk_err {
             SdkError::ProviderRejected { retry_after, .. } => *retry_after,

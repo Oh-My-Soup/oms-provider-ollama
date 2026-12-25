@@ -3,7 +3,9 @@
 use std::{fmt, time::Duration};
 
 use oms_contracts::{ContractError, LogicalCallId};
-use oms_provider_support::{ImageEncodeError, LogicalCallIdsExhausted, UnresolvedContribution};
+use oms_provider_support::{
+    ImageEncodeError, LogicalCallIdsExhausted, StreamReceiverClosed, UnresolvedContribution,
+};
 use oms_sdk::SdkError;
 use thiserror::Error;
 
@@ -106,6 +108,12 @@ impl OllamaError {
 impl From<LogicalCallIdsExhausted> for OllamaError {
     fn from(error: LogicalCallIdsExhausted) -> Self {
         Self::IdOverflow(error.to_string())
+    }
+}
+
+impl From<StreamReceiverClosed> for OllamaError {
+    fn from(_: StreamReceiverClosed) -> Self {
+        Self::StreamReceiverClosed
     }
 }
 

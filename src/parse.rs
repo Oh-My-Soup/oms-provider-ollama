@@ -23,7 +23,8 @@ use oms_contracts::{
     ToolCallSpec, TurnId,
 };
 use oms_provider_support::{
-    ReplayPayloadStore, scrub_error_label, scrub_error_message, store_verified_payload,
+    PendingTurnCommit, ReplayPayloadStore, scrub_error_label, scrub_error_message,
+    store_verified_payload,
 };
 pub use oms_provider_support::{ThinkSplitChunk, ThinkTagStreamSplitter, strip_leading_think_tags};
 use serde::{Deserialize, Serialize};
@@ -206,45 +207,6 @@ where
     parser.finish().await
 }
 
-/// Finalized stream attempt result prior to emitting deferred terminal events (`CS-83`).
-pub(crate) enum ParsedTurnOutcome {
-    /// All events of the turn were already sent downstream.
-    Delivered(ProviderTurnResult),
-    /// The reply was empty and no observable output delta was sent (though `RequestAcknowledged`
-    /// may already have been emitted on the first NDJSON record), so the request can be repeated.
-    Empty(ProviderTurnResult),
-}
-
-impl ParsedTurnOutcome {
-    /// Emit deferred lifecycle events (`RequestAcknowledged` if not yet sent, `UsageUpdate`,
-    /// `Completed`) once the retry loop decides to accept an empty turn result.
-    pub(crate) async fn commit(
-        self,
-        acknowledged_at_unix_ms: u64,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-        ack_tracker: &oms_provider_support::TurnAckTracker,
-    ) -> Result<ProviderTurnResult, OllamaError> {
-        match self {
-            Self::Delivered(result) => Ok(result),
-            Self::Empty(result) => {
-                if ack_tracker.claim_first() {
-                    send_event(
-                        event_tx,
-                        ProviderEvent::RequestAcknowledged {
-                            response_id: None,
-                            acknowledged_at_unix_ms,
-                        },
-                    )
-                    .await?;
-                }
-                send_event(event_tx, ProviderEvent::UsageUpdate(result.usage)).await?;
-                send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
-                Ok(result)
-            }
-        }
-    }
-}
-
 /// Parser of an NDJSON stream that sends the events of each line as soon as it is complete.
 pub(crate) struct OllamaNdjsonParser<'a> {
     ctx: &'a ParseContext,
@@ -291,9 +253,9 @@ impl<'a> OllamaNdjsonParser<'a> {
         Ok(())
     }
 
-    /// End the stream and return the finalized turn outcome (deferring terminal events for empty
-    /// completions so the retry loop can safely retry without duplicating events).
-    pub(crate) async fn finish_outcome(mut self) -> Result<ParsedTurnOutcome, OllamaError> {
+    /// End the stream and return the turn. The terminal events of an empty reply are staged and not
+    /// sent, so that the retry loop can repeat the request without duplicating events (`CS-83`).
+    pub(crate) async fn finish_outcome(mut self) -> Result<PendingTurnCommit, OllamaError> {
         if let Some(trailing) = self.framer.finish()? {
             self.handle_line(&trailing).await?;
         }
@@ -309,13 +271,11 @@ impl<'a> OllamaNdjsonParser<'a> {
             .await
     }
 
-    /// End the stream, commit any deferred terminal events, and return the turn.
+    /// End the stream, send any staged terminal events, and return the turn.
     pub(crate) async fn finish(self) -> Result<ProviderTurnResult, OllamaError> {
-        let now_unix_ms = self.ctx.now_unix_ms;
         let event_tx = self.event_tx;
-        let ack_tracker = self.ack_tracker.clone();
-        let outcome = self.finish_outcome().await?;
-        outcome.commit(now_unix_ms, event_tx, &ack_tracker).await
+        let commit = self.finish_outcome().await?;
+        Ok(commit.commit(event_tx).await?)
     }
 
     async fn handle_line(&mut self, line: &str) -> Result<(), OllamaError> {
@@ -485,7 +445,7 @@ impl OllamaStreamState {
         event_tx: &mpsc::Sender<ProviderEvent>,
         replay_store: Option<&dyn ReplayPayloadStore>,
         ack_tracker: &oms_provider_support::TurnAckTracker,
-    ) -> Result<ParsedTurnOutcome, OllamaError> {
+    ) -> Result<PendingTurnCommit, OllamaError> {
         if !self.saw_done {
             return Err(OllamaError::MalformedResponse(
                 "Ollama stream ended before the `done` record, so the reply is incomplete"
@@ -588,8 +548,9 @@ impl OllamaStreamState {
         let finish_reason =
             map_done_reason(self.done_reason.as_deref(), !validated_calls.is_empty());
 
-        // Defer lifecycle events for completely empty completions so the pre-delta retry loop
-        // can discard and retry without sending duplicate `Completed` / `UsageUpdate` events.
+        // Stage the last events of a completely empty reply so the pre-delta retry loop can discard
+        // them and retry without sending duplicates. The `done` record has already sent
+        // `RequestAcknowledged`.
         if !self.emitted_any_delta
             && validated_calls.is_empty()
             && self.thinking_buf.is_empty()
@@ -604,7 +565,11 @@ impl OllamaStreamState {
                 replay_attachments: Vec::new(),
                 continuation: None,
             };
-            return Ok(ParsedTurnOutcome::Empty(result));
+            let staged_events = vec![
+                ProviderEvent::UsageUpdate(result.usage),
+                ProviderEvent::Completed(result.clone()),
+            ];
+            return Ok(PendingTurnCommit::new(result, staged_events));
         }
 
         Self::ensure_acknowledged(ctx, event_tx, ack_tracker).await?;
@@ -687,7 +652,7 @@ impl OllamaStreamState {
             continuation: None,
         };
         send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
-        Ok(ParsedTurnOutcome::Delivered(result))
+        Ok(PendingTurnCommit::new(result, Vec::new()))
     }
 }
 

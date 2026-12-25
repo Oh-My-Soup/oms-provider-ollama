@@ -301,6 +301,9 @@ pub fn encode_ollama_chat_request_with_options(
     }
     let model = effective_model(config, plan).to_owned();
     let compatibility_key = config.compatibility_key_for_model(&model);
+    let image_resolver = opts
+        .image_resolver
+        .filter(|_| config.supports_vision != Some(false));
 
     let mut messages: Vec<Value> = Vec::new();
     let mut static_system_prefix_count = 0usize;
@@ -353,7 +356,7 @@ pub fn encode_ollama_chat_request_with_options(
                 }
             }
             MessageRole::User => {
-                messages.push(encode_user_message(&msg.content, opts.image_resolver)?);
+                messages.push(encode_user_message(&msg.content, image_resolver)?);
             }
             MessageRole::Assistant => {
                 call_order = extract_host_call_order(msg);
@@ -440,8 +443,7 @@ pub fn encode_ollama_chat_request_with_options(
                         .unwrap_or(usize::MAX)
                 });
                 for result in results {
-                    let (content, images) =
-                        format_tool_outcome(&result.outcome, opts.image_resolver)?;
+                    let (content, images) = format_tool_outcome(&result.outcome, image_resolver)?;
                     let mut tool_msg = Map::new();
                     tool_msg.insert("role".to_owned(), Value::String("tool".to_owned()));
                     tool_msg.insert(

@@ -1442,6 +1442,38 @@ async fn unconfigured_resolver_and_non_vision_model_emit_image_placeholders() {
     assert!(wire["messages"][0].get("images").is_none());
 }
 
+#[test]
+fn the_encoder_sends_no_images_to_a_model_without_vision() {
+    let png_bytes = b"\x89PNG\r\n\x1a\ntext-only".to_vec();
+    let png_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&png_bytes));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(png_ref.clone(), png_bytes);
+
+    let config = OllamaChatConfig::new(
+        None,
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-encoder-vision").unwrap(),
+    )
+    .with_supports_vision(false);
+    let image = ContentBlock::ImageRef {
+        blob_ref: png_ref.clone(),
+        media_type: "image/png".to_owned(),
+    };
+    let encoded = encode_ollama_chat_request_with_options(
+        &config,
+        &make_plan(1, "qwen3:32b", vec![user_message(1, vec![image])]),
+        &EncodeOptions::new().with_image_resolver(&resolver),
+    )
+    .unwrap();
+
+    let message = &encoded.body["messages"][0];
+    assert_eq!(
+        message["content"],
+        format!("[image_ref: image/png {png_ref}]")
+    );
+    assert!(message.get("images").is_none());
+}
+
 #[tokio::test]
 async fn multimodal_tool_result_images_and_user_artifacts_encode_natively_with_fallback() {
     let png_bytes = b"\x89PNG\r\n\x1a\ntool-screenshot".to_vec();
@@ -1848,13 +1880,15 @@ fn config_retry_policy_explicit_keep_alive_and_legacy_serde_compatibility() {
 
     // Valid unit durations (including negative keep-forever like "-1m") and "0" pass validation;
     // bare unitless integers like "-1" or "3600" fail.
-    for valid in ["0", "5m", "30s", "1h30m", "24h", "500ms", "-1m", "-5s"] {
+    for valid in [
+        "0", "5m", "30s", "1h30m", "24h", "500ms", "-1m", "-5s", "+1m",
+    ] {
         assert!(
             cfg.clone().with_keep_alive(valid).validate().is_ok(),
             "expected keep_alive `{valid}` to pass validation"
         );
     }
-    for invalid in ["", "   ", "-", "-1", "3600", "5d"] {
+    for invalid in ["", "   ", "-", "+", "+-1m", "-1", "3600", "5d"] {
         assert!(
             matches!(
                 cfg.clone().with_keep_alive(invalid).validate(),
@@ -2150,4 +2184,84 @@ async fn dropped_event_receiver_interrupts_retry_backoff_immediately() {
         "dropping receiver should interrupt 30s Retry-After sleep immediately, elapsed={:?}",
         started.elapsed()
     );
+}
+
+type BodyChunk = Result<Vec<u8>, SdkError>;
+
+/// Broker whose response never ends, or never starts when `response` is `None`.
+struct StalledBroker {
+    response: Option<(u16, &'static [u8])>,
+    started: Notify,
+    open_bodies: Mutex<Vec<mpsc::Sender<BodyChunk>>>,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for StalledBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal(
+            "streaming transport expected".to_owned(),
+        ))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        self.started.notify_one();
+        let Some((status, body)) = self.response else {
+            return std::future::pending().await;
+        };
+
+        let (sender, chunks) = mpsc::channel(1);
+        sender.try_send(Ok(body.to_vec())).unwrap();
+        self.open_bodies.lock().unwrap().push(sender);
+        Ok(HttpBrokerStreamResponse {
+            status,
+            headers: BTreeMap::new(),
+            final_url: req.url,
+            redirect_count: 0,
+            chunks,
+        })
+    }
+}
+
+#[tokio::test]
+async fn dropped_event_receiver_stops_a_running_request() {
+    let first_line = b"{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":false}\n";
+    for response in [
+        None,
+        Some((503, b"{\"error\":".as_slice())),
+        Some((200, first_line.as_slice())),
+    ] {
+        let broker = Arc::new(StalledBroker {
+            response,
+            started: Notify::new(),
+            open_bodies: Mutex::default(),
+        });
+        let provider = OllamaChatProvider::new(
+            OllamaChatConfig::new(
+                None,
+                "qwen3:32b",
+                ProviderAccountAffinity::new("acct-stalled").unwrap(),
+            ),
+            Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+        )
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel(4);
+        let turn = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.stream_turn_typed(simple_user_plan("cancel while waiting"), tx),
+        );
+        let cancel = async {
+            broker.started.notified().await;
+            drop(rx);
+        };
+        let (result, ()) = tokio::join!(turn, cancel);
+
+        let error = result
+            .expect("the turn must end when its receiver is dropped")
+            .unwrap_err();
+        assert_eq!(error, OllamaError::StreamReceiverClosed);
+    }
 }
