@@ -2,25 +2,19 @@
 //! over brokered [`oms_sdk::HttpCredentialBroker`] transport with optional Bearer auth
 //! and strict [`oms_contracts::RedirectPolicy::DenyAll`] (RFC-0001 v5 §4.3, §4.4 Slot 1, R19, B5).
 
-use std::{
-    collections::BTreeMap,
-    future::{Future, poll_fn},
-    pin::pin,
-    sync::Arc,
-    task::Poll,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ContentBlock, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
-    ProjectionConstraints, ProviderEvent, ProviderRequestPlan, ProviderTurnResult, TurnId,
+    CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions, ProjectionConstraints,
+    ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult, TurnId,
 };
 use oms_provider_support::{
     ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
     ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome, classify_http_response,
-    evaluate_empty_completion_retry, execute_pre_delta_with_retry, parse_error_json,
-    scrub_error_message, scrub_raw_body_excerpt,
+    estimate_plan_tokens, execute_pre_delta_with_retry, is_benign_empty_completion,
+    is_retryable_sdk_error, parse_error_json, scrub_error_message, scrub_raw_body_excerpt,
+    sleep_or_receiver_closed,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -201,7 +195,11 @@ impl OllamaChatProvider {
                 "preserve_atomic_tool_call_result_pairs",
                 "preserve_tool_name_on_tool_results",
             ],
-            estimate_input_tokens(plan),
+            estimate_plan_tokens(
+                plan,
+                self.config.system_override.as_deref(),
+                !self.config.strip_thinking_history,
+            ),
         )
     }
 
@@ -223,9 +221,9 @@ impl OllamaChatProvider {
     /// returning strongly typed [`OllamaError`].
     ///
     /// Supported `SamplingParams` (`temperature`, `top_p`, `top_k`, `max_output_tokens` ->
-    /// `num_predict`, `stop_sequences` -> `stop`) are mapped into Ollama's `"options"` object
-    /// and `CacheRetention` maps to top-level `"keep_alive"`. `ServiceTier` is validated and
-    /// omitted on the wire because Ollama `/api/chat` exposes no serving tier field.
+    /// `num_predict`, `stop_sequences` -> `stop`) are mapped into Ollama's `"options"` object.
+    /// `CacheRetention` and `ServiceTier` are validated without emitting server-global
+    /// `keep_alive` overrides or unsupported fields.
     pub async fn stream_turn_with_options_typed(
         &self,
         plan: ProviderRequestPlan,
@@ -251,12 +249,12 @@ impl OllamaChatProvider {
             &retry_policy,
             &cancel,
             self.clock.as_ref(),
-            |delay| sleep_until_retry(delay, &event_tx),
+            |delay| sleep_or_receiver_closed(delay, event_tx.clone()),
             |_attempt| {
                 let encoded = &encoded;
                 let event_tx = &event_tx;
                 async move {
-                    self.execute_single_attempt(turn_id, encoded, &retry_policy, event_tx)
+                    self.execute_single_attempt(turn_id, encoded, event_tx)
                         .await
                 }
             },
@@ -276,7 +274,6 @@ impl OllamaChatProvider {
         &self,
         turn_id: TurnId,
         encoded: &EncodedOllamaRequest,
-        retry_policy: &RetryPolicy,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> PreDeltaAttemptOutcome<ParsedTurnOutcome, OllamaError> {
         if event_tx.is_closed() {
@@ -295,18 +292,19 @@ impl OllamaChatProvider {
 
         let status = stream_resp.status;
         if !(200..300).contains(&status) {
-            let outcome = classify_http_response(
-                status,
-                &stream_resp.headers,
-                self.clock.now_unix_ms(),
-                retry_policy,
-            );
+            let outcome =
+                classify_http_response(status, &stream_resp.headers, self.clock.now_unix_ms());
             let body_excerpt =
                 parse_http_error_excerpt(&ResponseBody::new(stream_resp).read_error_body().await);
             let error = OllamaError::HttpStatus {
                 status,
                 body_excerpt,
             };
+            // Local Ollama returns 500 for unknown scheduler failures (including model loader
+            // crashes) and 503 when the queue is full; avoid re-loading a crashing model locally.
+            if status == 500 && self.config.is_local_endpoint() {
+                return PreDeltaAttemptOutcome::FatalError(error);
+            }
             return match outcome {
                 RetryableHttpOutcome::Retryable { retry_after, .. } => {
                     PreDeltaAttemptOutcome::RetryableError {
@@ -358,24 +356,21 @@ impl OllamaChatProvider {
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
 
-        if !parsed.committed
-            && evaluate_empty_completion_retry(
-                &parsed.result,
-                parsed.emitted_any_delta,
-                0,
-                Duration::ZERO,
-                retry_policy,
-                0.0,
-            )
-            .should_retry()
-        {
-            return PreDeltaAttemptOutcome::EmptyCompletion {
-                emitted_any_delta: parsed.emitted_any_delta,
-                result: parsed,
-            };
+        match parsed {
+            ParsedTurnOutcome::Delivered(result) => {
+                PreDeltaAttemptOutcome::Completed(ParsedTurnOutcome::Delivered(result))
+            }
+            ParsedTurnOutcome::Empty(result) => {
+                if is_benign_empty_completion(&result, false) {
+                    PreDeltaAttemptOutcome::EmptyCompletion {
+                        emitted_any_delta: false,
+                        result: ParsedTurnOutcome::Empty(result),
+                    }
+                } else {
+                    PreDeltaAttemptOutcome::Completed(ParsedTurnOutcome::Empty(result))
+                }
+            }
         }
-
-        PreDeltaAttemptOutcome::Completed(parsed)
     }
 }
 
@@ -404,11 +399,10 @@ impl Provider for OllamaChatProvider {
 
     async fn stream_turn_with_options(
         &self,
-        plan: ProviderRequestPlan,
-        options: ModelRequestOptions,
+        envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
-        self.stream_turn_with_options_typed(plan, options, event_tx)
+        self.stream_turn_with_options_typed(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
     }
@@ -418,55 +412,19 @@ fn classify_broker_error(
     sdk_err: SdkError,
     emitted_any_delta: bool,
 ) -> PreDeltaAttemptOutcome<ParsedTurnOutcome, OllamaError> {
-    match sdk_err {
-        SdkError::TimedOut(_) | SdkError::ConnectionLost(_) => {
-            PreDeltaAttemptOutcome::RetryableError {
-                error: OllamaError::Broker(sdk_err),
-                emitted_any_delta,
-                retry_after: None,
-            }
+    if is_retryable_sdk_error(&sdk_err) {
+        let retry_after = match &sdk_err {
+            SdkError::ProviderRejected { retry_after, .. } => *retry_after,
+            _ => None,
+        };
+        PreDeltaAttemptOutcome::RetryableError {
+            error: OllamaError::Broker(sdk_err),
+            emitted_any_delta,
+            retry_after,
         }
-        other => PreDeltaAttemptOutcome::FatalError(OllamaError::Broker(other)),
+    } else {
+        PreDeltaAttemptOutcome::FatalError(OllamaError::Broker(sdk_err))
     }
-}
-
-async fn sleep_until_retry(delay: Duration, event_tx: &mpsc::Sender<ProviderEvent>) {
-    let mut timer = pin!(tokio::time::sleep(delay));
-    let mut closed = pin!(event_tx.closed());
-    poll_fn(|cx| {
-        if closed.as_mut().poll(cx).is_ready() || timer.as_mut().poll(cx).is_ready() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
-}
-
-fn estimate_input_tokens(plan: &ProviderRequestPlan) -> u64 {
-    let mut chars = 0usize;
-    for msg in &plan.messages {
-        for block in &msg.content {
-            match block {
-                ContentBlock::Text { text } | ContentBlock::Reasoning { text, .. } => {
-                    chars = chars.saturating_add(text.len());
-                }
-                ContentBlock::ToolCall(spec) => {
-                    chars = chars
-                        .saturating_add(spec.tool_name.len())
-                        .saturating_add(spec.arguments_json.to_string().len());
-                }
-                ContentBlock::ToolResult(res) => {
-                    chars = chars.saturating_add(res.tool_name.len() + 32);
-                }
-                ContentBlock::ImageRef { .. } => {
-                    chars = chars.saturating_add(1_024);
-                }
-                _ => {}
-            }
-        }
-    }
-    ((chars / 4) as u64).max(1)
 }
 
 fn parse_http_error_excerpt(body: &[u8]) -> String {

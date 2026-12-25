@@ -2,23 +2,25 @@
 //!
 //! Encodes a frozen [`ProviderRequestPlan`] into Ollama's native `/api/chat` payload:
 //! - `model`: effective model name
-//! - `messages`: `system`, `user` (with native `images: ["<raw-base64>"]` for `ImageRef`s),
-//!   `assistant` (with `thinking` & `tool_calls`), and `tool` (with `tool_name` & `content`,
-//!   preserving non-empty error content invariant)
+//! - `messages`: `system`, `user` (with native `images: ["<raw-base64>"]` for `ImageRef`s when an
+//!   [`ImagePayloadResolver`] is attached, or placeholder text otherwise), `assistant` (with
+//!   `thinking` & `tool_calls`), and `tool` (with `tool_name`, `content`, and native `images` for
+//!   multimodal tool results, preserving the non-empty error content invariant)
 //! - `tools`: `[{ "type": "function", "function": { "name", "description", "parameters" } }]`
 //!   sanitized through [`crate::schema::sanitize_schema_for_ollama`]
 //! - `think`: mapped via [`crate::config::map_ollama_think`]
 //! - `options`: `num_ctx`, `temperature`, `num_predict`, `top_p`, `top_k`, `stop`
-//! - `keep_alive`: mapped from [`oms_contracts::CacheRetention`] via
-//!   [`crate::config::map_ollama_keep_alive`] (`ServiceTier` is accepted and omitted on the wire
-//!   because Ollama `/api/chat` exposes no serving tier field)
+//! - `keep_alive`: emitted only when explicitly configured on [`crate::config::OllamaChatConfig`]
+//!   so per-request [`oms_contracts::CacheRetention`] hints never override server-wide
+//!   `OLLAMA_KEEP_ALIVE` (`ServiceTier` is likewise validated and omitted because Ollama `/api/chat`
+//!   exposes no serving tier field)
 //! - `stream`: `true` (default).
 
-use std::collections::HashSet;
+use std::{collections::HashSet, convert::Infallible};
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
-    ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey,
+    BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId,
+    MessageRole, ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey,
     ToolDescriptor, ToolOutcome, ToolResultBlock,
 };
 pub use oms_provider_support::{
@@ -27,13 +29,13 @@ pub use oms_provider_support::{
 };
 use oms_provider_support::{
     extract_host_call_order, resolve_and_encode_image_ref, resolve_request_contributions,
-    turn_local_position, validate_image_media_type,
+    turn_local_position,
 };
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    config::{OllamaChatConfig, PROVIDER_MODULE_ID, map_ollama_keep_alive, map_ollama_think},
+    config::{OllamaChatConfig, PROVIDER_MODULE_ID, map_ollama_think},
     error::OllamaError,
     parse::strip_leading_think_tags,
     schema::sanitize_schema_for_ollama,
@@ -134,12 +136,38 @@ pub fn encode_ollama_tool(desc: &ToolDescriptor) -> Value {
 
 /// Render a canonical [`ToolOutcome`] into plain text enforcing a non-empty message on failures.
 pub fn encode_tool_outcome(outcome: &ToolOutcome) -> String {
+    let Ok((text, _)) = format_tool_outcome(outcome, |_, _| Ok::<Option<Value>, Infallible>(None));
+    text
+}
+
+fn encode_tool_outcome_with_images(
+    outcome: &ToolOutcome,
+    image_resolver: Option<&dyn ImagePayloadResolver>,
+) -> Result<(String, Vec<Value>), OllamaError> {
+    format_tool_outcome(outcome, |blob_ref, media_type| {
+        let Some(resolver) = image_resolver else {
+            return Ok(None);
+        };
+        let encoded = resolve_and_encode_image_ref(blob_ref, media_type, resolver, None)?;
+        Ok(Some(Value::String(encoded.base64_data().to_owned())))
+    })
+}
+
+fn format_tool_outcome<E>(
+    outcome: &ToolOutcome,
+    mut resolve_image: impl FnMut(&BlobRef, &str) -> Result<Option<Value>, E>,
+) -> Result<(String, Vec<Value>), E> {
     match outcome {
         ToolOutcome::Completed { output } => {
             let mut parts = Vec::new();
+            let mut images = Vec::new();
             for block in &output.content_blocks {
                 match block {
-                    ContentBlock::Text { text } if !text.is_empty() => parts.push(text.clone()),
+                    ContentBlock::Text { text } => {
+                        if !text.is_empty() {
+                            parts.push(text.clone());
+                        }
+                    }
                     ContentBlock::ArtifactRef {
                         blob_ref,
                         media_type,
@@ -151,54 +179,70 @@ pub fn encode_tool_outcome(outcome: &ToolOutcome) -> String {
                     ContentBlock::Redacted { reason, .. } => {
                         parts.push(format!("[redacted: {reason}]"));
                     }
-                    _ => {}
+                    ContentBlock::ImageRef {
+                        blob_ref,
+                        media_type,
+                    } => {
+                        if let Some(image_val) = resolve_image(blob_ref, media_type)? {
+                            images.push(image_val);
+                        } else {
+                            parts.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                        }
+                    }
+                    ContentBlock::Reasoning { .. }
+                    | ContentBlock::ToolCall(_)
+                    | ContentBlock::ToolResult(_) => {}
                 }
             }
             let joined = parts.join("\n");
-            if output.is_error && joined.trim().is_empty() {
+            let text = if output.is_error && joined.trim().is_empty() {
                 "Tool execution returned an error.".to_owned()
             } else {
                 joined
-            }
+            };
+            Ok((text, images))
         }
         ToolOutcome::Failed {
             error_code,
             message,
             retryable,
         } => {
-            if message.trim().is_empty() {
+            let text = if message.trim().is_empty() {
                 format!("Tool failed [{error_code}] (retryable={retryable}).")
             } else {
                 format!("Tool failed [{error_code}] (retryable={retryable}): {message}")
-            }
+            };
+            Ok((text, Vec::new()))
         }
         ToolOutcome::Denied {
             reason,
             hard_denial,
         } => {
-            if reason.trim().is_empty() {
+            let text = if reason.trim().is_empty() {
                 format!("Tool execution denied (hard_denial={hard_denial}).")
             } else {
                 format!("Tool execution denied (hard_denial={hard_denial}): {reason}")
-            }
+            };
+            Ok((text, Vec::new()))
         }
         ToolOutcome::Cancelled {
             reason,
             non_execution_proven,
         } => {
-            if reason.trim().is_empty() {
+            let text = if reason.trim().is_empty() {
                 format!("Tool execution cancelled (non_execution_proven={non_execution_proven}).")
             } else {
                 format!(
                     "Tool execution cancelled (non_execution_proven={non_execution_proven}): {reason}"
                 )
-            }
+            };
+            Ok((text, Vec::new()))
         }
         ToolOutcome::OutcomeUnknown {
             reason,
             last_observed_state,
         } => {
-            if reason.trim().is_empty() {
+            let text = if reason.trim().is_empty() {
                 format!(
                     "Tool execution outcome unknown (last_observed_state={last_observed_state:?})."
                 )
@@ -206,7 +250,8 @@ pub fn encode_tool_outcome(outcome: &ToolOutcome) -> String {
                 format!(
                     "Tool execution outcome unknown (last_observed_state={last_observed_state:?}): {reason}"
                 )
-            }
+            };
+            Ok((text, Vec::new()))
         }
     }
 }
@@ -328,7 +373,24 @@ pub fn encode_ollama_chat_request_with_options(
                                 }
                             }));
                         }
-                        _ => {}
+                        ContentBlock::ArtifactRef {
+                            blob_ref,
+                            media_type,
+                            label,
+                        } => {
+                            let lbl = label.as_deref().unwrap_or("artifact");
+                            text_parts.push(format!("[{lbl}: {media_type} ({blob_ref})]"));
+                        }
+                        ContentBlock::Redacted { reason, .. } => {
+                            text_parts.push(format!("[redacted: {reason}]"));
+                        }
+                        ContentBlock::ImageRef {
+                            blob_ref,
+                            media_type,
+                        } => {
+                            text_parts.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                        }
+                        ContentBlock::ToolResult(_) => {}
                     }
                 }
 
@@ -364,11 +426,19 @@ pub fn encode_ollama_chat_request_with_options(
                         .unwrap_or(usize::MAX)
                 });
                 for result in results {
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_name": result.tool_name,
-                        "content": encode_tool_outcome(&result.outcome)
-                    }));
+                    let (content, images) =
+                        encode_tool_outcome_with_images(&result.outcome, opts.image_resolver)?;
+                    let mut tool_msg = Map::new();
+                    tool_msg.insert("role".to_owned(), Value::String("tool".to_owned()));
+                    tool_msg.insert(
+                        "tool_name".to_owned(),
+                        Value::String(result.tool_name.clone()),
+                    );
+                    tool_msg.insert("content".to_owned(), Value::String(content));
+                    if !images.is_empty() {
+                        tool_msg.insert("images".to_owned(), Value::Array(images));
+                    }
+                    messages.push(Value::Object(tool_msg));
                 }
             }
         }
@@ -440,9 +510,11 @@ pub fn encode_ollama_chat_request_with_options(
         );
     }
 
-    if let Some(keep_alive) = opts
-        .request_options
-        .and_then(|request_options| map_ollama_keep_alive(request_options.cache_retention))
+    if let Some(keep_alive) = config
+        .keep_alive
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
     {
         root.insert(
             "keep_alive".to_owned(),
@@ -481,6 +553,14 @@ fn encode_user_message(
     for block in blocks {
         match block {
             ContentBlock::Text { text } => text_parts.push(text.clone()),
+            ContentBlock::ArtifactRef {
+                blob_ref,
+                media_type,
+                label,
+            } => {
+                let lbl = label.as_deref().unwrap_or("artifact");
+                text_parts.push(format!("[{lbl}: {media_type} ({blob_ref})]"));
+            }
             ContentBlock::Redacted { reason, .. } => {
                 text_parts.push(format!("[redacted: {reason}]"));
             }
@@ -488,17 +568,17 @@ fn encode_user_message(
                 blob_ref,
                 media_type,
             } => {
-                let encoded = if let Some(resolver) = image_resolver {
-                    resolve_and_encode_image_ref(blob_ref, media_type, resolver, None)?
+                if let Some(resolver) = image_resolver {
+                    let encoded =
+                        resolve_and_encode_image_ref(blob_ref, media_type, resolver, None)?;
+                    images.push(Value::String(encoded.base64_data().to_owned()));
                 } else {
-                    validate_image_media_type(media_type)?;
-                    return Err(OllamaError::UnresolvedImage {
-                        blob_ref: blob_ref.clone(),
-                    });
-                };
-                images.push(Value::String(encoded.base64_data().to_owned()));
+                    text_parts.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                }
             }
-            _ => {}
+            ContentBlock::Reasoning { .. }
+            | ContentBlock::ToolCall(_)
+            | ContentBlock::ToolResult(_) => {}
         }
     }
 
@@ -514,7 +594,12 @@ fn encode_user_message(
 fn tool_results(message: &CanonicalMessage) -> impl Iterator<Item = &ToolResultBlock> {
     message.content.iter().filter_map(|block| match block {
         ContentBlock::ToolResult(result) => Some(result),
-        _ => None,
+        ContentBlock::Text { .. }
+        | ContentBlock::Reasoning { .. }
+        | ContentBlock::ToolCall(_)
+        | ContentBlock::ImageRef { .. }
+        | ContentBlock::ArtifactRef { .. }
+        | ContentBlock::Redacted { .. } => None,
     })
 }
 
@@ -523,8 +608,22 @@ fn join_text_blocks(blocks: &[ContentBlock]) -> String {
     for block in blocks {
         match block {
             ContentBlock::Text { text } => parts.push(text.clone()),
+            ContentBlock::ArtifactRef {
+                blob_ref,
+                media_type,
+                label,
+            } => {
+                let lbl = label.as_deref().unwrap_or("artifact");
+                parts.push(format!("[{lbl}: {media_type} ({blob_ref})]"));
+            }
             ContentBlock::Redacted { reason, .. } => parts.push(format!("[redacted: {reason}]")),
-            _ => {}
+            ContentBlock::ImageRef {
+                blob_ref,
+                media_type,
+            } => parts.push(format!("[image_ref: {media_type} {blob_ref}]")),
+            ContentBlock::Reasoning { .. }
+            | ContentBlock::ToolCall(_)
+            | ContentBlock::ToolResult(_) => {}
         }
     }
     parts.join("\n")

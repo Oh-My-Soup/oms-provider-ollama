@@ -934,7 +934,8 @@ async fn test_5_b5_cross_origin_302_redirect_rejected_and_brokered_bearer_auth()
     let broker = Arc::new(
         ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
             .unwrap()
-            .with_redactor(redactor),
+            .with_redactor(redactor)
+            .unwrap(),
     );
     broker
         .register_secret(

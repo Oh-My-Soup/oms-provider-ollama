@@ -199,34 +199,38 @@ where
     parser.finish().await
 }
 
-/// Finalized stream attempt result prior to emitting deferred terminal events.
-pub(crate) struct ParsedTurnOutcome {
-    pub(crate) result: ProviderTurnResult,
-    pub(crate) emitted_any_delta: bool,
-    pub(crate) committed: bool,
+/// Finalized stream attempt result prior to emitting deferred terminal events (`CS-83`).
+pub(crate) enum ParsedTurnOutcome {
+    /// All events of the turn were already sent downstream.
+    Delivered(ProviderTurnResult),
+    /// The reply was empty and no event was sent, so the request can be repeated.
+    Empty(ProviderTurnResult),
 }
 
 impl ParsedTurnOutcome {
     /// Emit deferred lifecycle events (`RequestAcknowledged`, `UsageUpdate`, `Completed`)
-    /// once the retry loop decides to accept this turn result.
+    /// once the retry loop decides to accept an empty turn result.
     pub(crate) async fn commit(
         self,
         acknowledged_at_unix_ms: u64,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, OllamaError> {
-        if !self.committed {
-            send_event(
-                event_tx,
-                ProviderEvent::RequestAcknowledged {
-                    response_id: None,
-                    acknowledged_at_unix_ms,
-                },
-            )
-            .await?;
-            send_event(event_tx, ProviderEvent::UsageUpdate(self.result.usage)).await?;
-            send_event(event_tx, ProviderEvent::Completed(self.result.clone())).await?;
+        match self {
+            Self::Delivered(result) => Ok(result),
+            Self::Empty(result) => {
+                send_event(
+                    event_tx,
+                    ProviderEvent::RequestAcknowledged {
+                        response_id: None,
+                        acknowledged_at_unix_ms,
+                    },
+                )
+                .await?;
+                send_event(event_tx, ProviderEvent::UsageUpdate(result.usage)).await?;
+                send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+                Ok(result)
+            }
         }
-        Ok(self.result)
     }
 }
 
@@ -307,7 +311,6 @@ impl<'a> OllamaNdjsonParser<'a> {
 
 #[derive(Default)]
 struct OllamaStreamState {
-    acknowledged: bool,
     emitted_any_delta: bool,
     saw_done: bool,
     done_reason: Option<String>,
@@ -324,8 +327,8 @@ impl OllamaStreamState {
         ctx: &ParseContext,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<(), OllamaError> {
-        if !self.acknowledged {
-            self.acknowledged = true;
+        if !self.emitted_any_delta {
+            self.emitted_any_delta = true;
             send_event(
                 event_tx,
                 ProviderEvent::RequestAcknowledged {
@@ -576,11 +579,7 @@ impl OllamaStreamState {
                 replay_attachments: Vec::new(),
                 continuation: None,
             };
-            return Ok(ParsedTurnOutcome {
-                result,
-                emitted_any_delta: false,
-                committed: false,
-            });
+            return Ok(ParsedTurnOutcome::Empty(result));
         }
 
         self.ensure_acknowledged(ctx, event_tx).await?;
@@ -663,11 +662,7 @@ impl OllamaStreamState {
             continuation: None,
         };
         send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
-        Ok(ParsedTurnOutcome {
-            result,
-            emitted_any_delta: self.emitted_any_delta,
-            committed: true,
-        })
+        Ok(ParsedTurnOutcome::Delivered(result))
     }
 }
 

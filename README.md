@@ -18,7 +18,10 @@ Select it with `--provider ollama`. The default model is `qwen3:32b`. A local se
 
 ## Behavior
 
-- Replies are streamed line by line as they arrive. `timeout_ms` limits the time without new data.
+- Replies are streamed line by line as they arrive. `timeout_ms` limits the wait for each attempt without new data; request timeouts are not retried so long model loads are not restarted.
+- Before any assistant output delta is emitted, transient HTTP failures (`408`, `424`, `429`, `502`, `503`, `504`, `529`, plus `500` on remote endpoints), pre-delta disconnects, and benign empty completions are retried under `OllamaChatConfig::retry_policy`, so a turn can wait across multiple attempts before failing.
+- Canonical `ImageRef` blocks in both user messages and tool results are resolved via `ImagePayloadResolver` into Ollama's native `message.images` raw base64 array, falling back to `[image_ref: ...]` placeholder text when no resolver is configured.
+- `ModelRequestOptions` sampling overrides (`temperature`, `top_p`, `top_k`, `max_output_tokens`, `stop_sequences`) map into Ollama's `options` object. `keep_alive` is only sent when explicitly configured on `OllamaChatConfig` so server-side `OLLAMA_KEEP_ALIVE` is preserved.
 - Ollama matches tool results by their order, so calls without an ID keep none and results follow the order of the calls.
 - Memory is sent as user messages. Recall for the current turn is placed before the last user message, so that the prompt cache of the older history stays valid. Only system instructions have the system role.
 

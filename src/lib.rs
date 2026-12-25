@@ -15,16 +15,19 @@
 //!   object and stringified JSON `tool_calls[].function.arguments`.
 //! - **Pre-Delta Transient HTTP & Empty-Completion Retry (`provider.rs`)**:
 //!   Wraps pre-delta turns in [`oms_provider_support::execute_pre_delta_with_retry`] with a
-//!   bounded [`RetryPolicy`] honoring `408`/`424`/`429`/`500`/`502`/`503`/`504`/`529` and
-//!   `Retry-After` strictly before any assistant delta is emitted (`R9`, `R13`), plus safe
-//!   benign empty-completion retry via [`oms_provider_support::evaluate_empty_completion_retry`].
+//!   bounded [`RetryPolicy`] honoring transient HTTP statuses (`408`/`424`/`429`/`502`/`503`/
+//!   `504`/`529`, plus `500` on remote endpoints) and `Retry-After` strictly before any assistant
+//!   delta is emitted (`R9`, `R13`), plus safe benign empty-completion retry via
+//!   [`oms_provider_support::evaluate_empty_completion_retry`]. Request timeouts (`TimedOut`) are
+//!   not retried so long model loads are never restarted.
 //! - **Multimodal `ImageRef` & `ModelRequestOptions` (`encode.rs`, `config.rs`)**:
-//!   Resolves canonical `ContentBlock::ImageRef` blocks through [`ImagePayloadResolver`] into
-//!   Ollama's native `message.images` raw-base64 array (failing closed on disallowed MIME types,
-//!   oversized/empty/corrupt payloads, or missing resolvers) and implements
-//!   [`oms_sdk::Provider::stream_turn_with_options`] mapping `SamplingParams` (`temperature`,
-//!   `top_p`, `top_k`, `max_output_tokens` -> `num_predict`, `stop_sequences` -> `stop`) and
-//!   `CacheRetention` -> `keep_alive`.
+//!   Resolves canonical `ContentBlock::ImageRef` blocks in both user and tool-result messages
+//!   through [`ImagePayloadResolver`] into Ollama's native `message.images` raw-base64 array
+//!   (falling back to `[image_ref: ...]` placeholder text when no resolver is configured, and
+//!   failing closed on disallowed MIME types or oversized/empty/corrupt payloads when resolving)
+//!   and implements [`oms_sdk::Provider::stream_turn_with_options`] mapping `SamplingParams`
+//!   (`temperature`, `top_p`, `top_k`, `max_output_tokens` -> `num_predict`,
+//!   `stop_sequences` -> `stop`).
 //! - **RFC-0001 B4 & B5 Enforcement**: Leaves the native call ID empty when Ollama omits it and
 //!   sends tool results in the order of their calls, rejects duplicate/empty
 //!   explicit call IDs or malformed arguments fail-closed, supports optional brokered
@@ -46,8 +49,7 @@ pub use config::{
     DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock, LogicalCallIdAllocator,
     OLLAMA_CHAT_API_FAMILY, OllamaChatConfig, OllamaReasoningEffort, OllamaRuntimeOptions,
     OllamaThinkValue, PROVIDER_MODULE_ID, PROVIDER_VERSION, RetryPolicy, StaticEpochProvider,
-    SystemClock, ThinkingCallback, map_ollama_keep_alive, map_ollama_think, model_family,
-    normalize_base_url,
+    SystemClock, ThinkingCallback, map_ollama_think, model_family, normalize_base_url,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedImageBlock, EncodedOllamaRequest, ImageEncodeError,

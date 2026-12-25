@@ -4,7 +4,7 @@
 use std::{cell::Cell, collections::BTreeMap};
 
 use oms_contracts::{
-    CacheRetention, ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
 pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy, ThinkingCallback};
 pub use oms_sdk::{
@@ -218,16 +218,6 @@ pub const fn map_ollama_think(
     }
 }
 
-/// Map a canonical [`CacheRetention`] hint onto Ollama's top-level `"keep_alive"` duration
-/// (`Default` -> omitted, `Ephemeral` -> `"5m"`, `Persistent` -> `"1h"`).
-pub const fn map_ollama_keep_alive(retention: CacheRetention) -> Option<&'static str> {
-    match retention {
-        CacheRetention::Default => None,
-        CacheRetention::Ephemeral => Some("5m"),
-        CacheRetention::Persistent => Some("1h"),
-    }
-}
-
 /// Optional Ollama runtime inference options emitted under `"options": { ... }`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OllamaRuntimeOptions {
@@ -291,6 +281,11 @@ pub struct OllamaChatConfig {
     /// Optional runtime inference options (`num_ctx`, `temperature`, `num_predict`, etc.).
     #[serde(default)]
     pub options: OllamaRuntimeOptions,
+    /// Optional explicit Ollama `keep_alive` duration (e.g. `"30m"` or `"24h"`).
+    ///
+    /// Left unset by default so the server's `OLLAMA_KEEP_ALIVE` policy stays in effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_alive: Option<String>,
     /// Optional extra HTTP headers (sanitized against `host` / credential smuggling).
     #[serde(default)]
     pub custom_headers: BTreeMap<String, String>,
@@ -343,6 +338,7 @@ impl OllamaChatConfig {
             boolean_thinking: false,
             strip_thinking_history: false,
             options: OllamaRuntimeOptions::default(),
+            keep_alive: None,
             custom_headers: BTreeMap::new(),
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
@@ -412,6 +408,12 @@ impl OllamaChatConfig {
         self
     }
 
+    /// Set an explicit Ollama `keep_alive` duration override (e.g. `"30m"` or `"24h"`).
+    pub fn with_keep_alive(mut self, keep_alive: impl Into<String>) -> Self {
+        self.keep_alive = Some(keep_alive.into());
+        self
+    }
+
     pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
         self.retry_policy = retry_policy;
         self
@@ -475,6 +477,20 @@ impl OllamaChatConfig {
             }
         }
         Ok(())
+    }
+
+    /// Returns `true` when `endpoint_url` targets a loopback address (`localhost`, `127.0.0.0/8`,
+    /// or `::1`).
+    pub(crate) fn is_local_endpoint(&self) -> bool {
+        let Ok(parsed) = Url::parse(self.endpoint_url.trim()) else {
+            return false;
+        };
+        match parsed.host() {
+            Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+            Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+            None => false,
+        }
     }
 
     /// Derive the [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s.
