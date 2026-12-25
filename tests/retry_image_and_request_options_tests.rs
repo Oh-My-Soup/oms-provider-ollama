@@ -1,15 +1,16 @@
 //! Regression tests for `oms-provider-ollama`:
 //! - Pre-delta transient HTTP retry (`408`/`424`/`429`/`502`/`503`/`504`/`529`, plus `500` on
-//!   remote endpoints) with `Retry-After` / `retry-after-ms` while preserving
+//!   `https://ollama.com` only) with `Retry-After` / `retry-after-ms` while preserving
 //!   `ScopedHttpCredentialBroker` and `RedirectPolicy::DenyAll` (`R9`, `R13`, `R19`).
 //! - Non-retry invariants once any assistant delta (`TextDelta` or `ReasoningDelta`) has been
-//!   emitted downstream (`R9`, `R13`), on request timeouts (`SdkError::TimedOut`), and on local
-//!   Ollama HTTP `500` responses.
-//! - Safe benign empty-completion retry via `evaluate_empty_completion_retry` without duplicate
+//!   emitted downstream (`R9`, `R13`), on request timeouts (`SdkError::TimedOut`), and on
+//!   self-hosted local or LAN Ollama HTTP `500` responses.
+//! - Safe benign empty-completion retry via `is_benign_empty_completion` without duplicate
 //!   lifecycle events.
 //! - Native multimodal `ImageRef` wire encoding (`message.images: ["<raw-base64>"]`) for both
-//!   user messages and tool results, placeholder fallback when no resolver is configured, and
-//!   fail-closed invalid-MIME, oversized, empty, and corrupt-digest rejection.
+//!   user messages and tool results, placeholder fallback when no resolver is configured, when
+//!   `supports_vision` is `Some(false)`, or when an image is unsupported, oversized, empty, or
+//!   missing, and fail-closed rejection on non-content-addressed refs and tampered digests.
 //! - `ModelRequestOptions` encoding (`SamplingParams`, `CacheRetention`, `ServiceTier`) and
 //!   explicit `OllamaChatConfig::keep_alive` through `Provider::stream_turn_with_options`.
 
@@ -1845,11 +1846,15 @@ fn config_retry_policy_explicit_keep_alive_and_legacy_serde_compatibility() {
     assert_eq!(legacy_decoded.supports_vision, None);
     assert_eq!(legacy_decoded.options.stop, Vec::<String>::new());
 
-    // Valid unit durations and "0" pass validation; unitless integers like "-1" or "3600" fail.
-    for valid in ["0", "5m", "30s", "1h30m", "24h", "500ms"] {
-        assert!(cfg.clone().with_keep_alive(valid).validate().is_ok());
+    // Valid unit durations (including negative keep-forever like "-1m") and "0" pass validation;
+    // bare unitless integers like "-1" or "3600" fail.
+    for valid in ["0", "5m", "30s", "1h30m", "24h", "500ms", "-1m", "-5s"] {
+        assert!(
+            cfg.clone().with_keep_alive(valid).validate().is_ok(),
+            "expected keep_alive `{valid}` to pass validation"
+        );
     }
-    for invalid in ["", "   ", "-1", "3600", "-5m", "5d"] {
+    for invalid in ["", "   ", "-", "-1", "3600", "5d"] {
         assert!(
             matches!(
                 cfg.clone().with_keep_alive(invalid).validate(),
@@ -1928,40 +1933,42 @@ async fn http_errors_convert_to_structured_sdk_provider_rejected_and_scope_500_r
         }
     ));
 
-    // 3. HTTP 400 context overflow -> SdkError::ProviderRejected { context_overflow: true }.
-    let broker_400 = Arc::new(ScriptedRetryBroker::default());
-    broker_400.push_http(
-        400,
-        &[],
-        vec![Ok(
-            b"{\"error\":\"prompt exceeds the context length limit\"}".to_vec(),
-        )],
-    );
-    let prov_400 = OllamaChatProvider::new(
-        OllamaChatConfig::new(
-            None,
-            "qwen3:32b",
-            ProviderAccountAffinity::new("acct-pr-400").unwrap(),
+    // 3. Real Ollama HTTP 400 context overflow messages -> SdkError::ProviderRejected { context_overflow: true }.
+    for overflow_body in [
+        r#"{"error":"request (3061 tokens) exceeds the available context size (2048 tokens), try increasing it"}"#,
+        r#"{"error":"the input length exceeds the context length"}"#,
+    ] {
+        let broker_400 = Arc::new(ScriptedRetryBroker::default());
+        broker_400.push_http(400, &[], vec![Ok(overflow_body.as_bytes().to_vec())]);
+        let prov_400 = OllamaChatProvider::new(
+            OllamaChatConfig::new(
+                None,
+                "qwen3:32b",
+                ProviderAccountAffinity::new("acct-pr-400").unwrap(),
+            )
+            .with_retry_policy(fast_policy),
+            Arc::clone(&broker_400) as Arc<dyn HttpCredentialBroker>,
         )
-        .with_retry_policy(fast_policy),
-        Arc::clone(&broker_400) as Arc<dyn HttpCredentialBroker>,
-    )
-    .unwrap();
-    let (tx3, _rx3) = mpsc::channel(4);
-    let err3 = Provider::stream_turn(&prov_400, simple_user_plan("400 overflow"), tx3)
-        .await
-        .expect_err("400 overflow must return ProviderRejected");
-    assert_eq!(broker_400.attempt_count(), 1);
-    assert!(matches!(
-        err3,
-        SdkError::ProviderRejected {
-            status: 400,
-            retryable: false,
-            retry_after: None,
-            context_overflow: true,
-            ..
-        }
-    ));
+        .unwrap();
+        let (tx3, _rx3) = mpsc::channel(4);
+        let err3 = Provider::stream_turn(&prov_400, simple_user_plan("400 overflow"), tx3)
+            .await
+            .expect_err("400 overflow must return ProviderRejected");
+        assert_eq!(broker_400.attempt_count(), 1);
+        assert!(
+            matches!(
+                err3,
+                SdkError::ProviderRejected {
+                    status: 400,
+                    retryable: false,
+                    retry_after: None,
+                    context_overflow: true,
+                    ..
+                }
+            ),
+            "expected context_overflow=true for Ollama 400 `{overflow_body}`, got {err3:?}"
+        );
+    }
 
     // 4. LAN self-hosted HTTP 500 (non-loopback, non-ollama.com) fails immediately with retryable: false.
     let broker_lan = Arc::new(ScriptedRetryBroker::default());

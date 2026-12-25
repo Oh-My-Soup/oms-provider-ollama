@@ -517,8 +517,9 @@ impl OllamaChatConfig {
 
     /// Validate an Ollama `/api/chat` `keep_alive` duration string.
     ///
-    /// Accepts `"0"` (immediate unload) or one or more positive Go `time.ParseDuration` segments
-    /// (`ns`, `us`, `µs`, `μs`, `ms`, `s`, `m`, `h`), rejecting bare unitless numbers like `"-1"` or
+    /// Accepts `"0"` (immediate unload) or one or more Go `time.ParseDuration` segments with units
+    /// (`ns`, `us`, `µs`, `μs`, `ms`, `s`, `m`, `h`), including a leading `-` (e.g. `"-1m"` to
+    /// keep a model loaded indefinitely), while rejecting bare unitless numbers like `"-1"` or
     /// `"3600"` that Ollama rejects with HTTP 400 `"missing unit in duration"`.
     fn validate_ollama_keep_alive(raw: &str) -> Result<(), OllamaError> {
         let trimmed = raw.trim();
@@ -530,7 +531,12 @@ impl OllamaChatConfig {
         if trimmed == "0" {
             return Ok(());
         }
-        let mut rest = trimmed;
+        let mut rest = trimmed.strip_prefix('-').unwrap_or(trimmed);
+        if rest.is_empty() {
+            return Err(OllamaError::InvalidConfig(format!(
+                "invalid keep_alive `{trimmed}`: expected \"0\" or duration with unit (e.g. \"30m\", \"-1m\")"
+            )));
+        }
         let mut parsed_segment = false;
         while !rest.is_empty() {
             let mut saw_digit = false;
@@ -549,7 +555,7 @@ impl OllamaChatConfig {
             }
             if !saw_digit {
                 return Err(OllamaError::InvalidConfig(format!(
-                    "invalid keep_alive `{trimmed}`: expected \"0\" or positive duration with unit (e.g. \"30m\", \"24h\")"
+                    "invalid keep_alive `{trimmed}`: expected \"0\" or duration with unit (e.g. \"30m\", \"-1m\")"
                 )));
             }
             let after_num = rest.get(num_end..).unwrap_or("");

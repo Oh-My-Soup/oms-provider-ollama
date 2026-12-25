@@ -210,7 +210,8 @@ where
 pub(crate) enum ParsedTurnOutcome {
     /// All events of the turn were already sent downstream.
     Delivered(ProviderTurnResult),
-    /// The reply was empty and no event was sent, so the request can be repeated.
+    /// The reply was empty and no observable output delta was sent (though `RequestAcknowledged`
+    /// may already have been emitted on the first NDJSON record), so the request can be repeated.
     Empty(ProviderTurnResult),
 }
 

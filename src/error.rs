@@ -156,7 +156,8 @@ impl From<OllamaError> for SdkError {
 
 fn is_ollama_context_overflow(body_excerpt: &str) -> bool {
     let lower = body_excerpt.to_ascii_lowercase();
-    lower.contains("context length")
+    lower.contains("exceeds the available context size")
+        || lower.contains("context length")
         || lower.contains("exceeds the context")
         || lower.contains("maximum context")
         || lower.contains("prompt is too long")
