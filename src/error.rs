@@ -1,9 +1,11 @@
 //! Error definitions for `oms-provider-ollama` (RFC-0001 v5 §4.4 Slot 1, R19, B4, B5).
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use oms_contracts::{ContractError, LogicalCallId};
-use oms_provider_support::{LogicalCallIdsExhausted, UnresolvedContribution};
+use oms_provider_support::{
+    ImageEncodeError, LogicalCallIdsExhausted, StreamReceiverClosed, UnresolvedContribution,
+};
 use oms_sdk::SdkError;
 use thiserror::Error;
 
@@ -48,7 +50,12 @@ pub enum OllamaError {
 
     /// HTTP credential broker returned a non-2xx status code.
     #[error("Ollama HTTP error {status}: {body_excerpt}")]
-    HttpStatus { status: u16, body_excerpt: String },
+    HttpStatus {
+        status: u16,
+        body_excerpt: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
+    },
 
     /// Ollama emitted a top-level NDJSON `{"error": "..."}` record or an invalid load stop.
     #[error("Ollama stream error: {message}")]
@@ -69,6 +76,10 @@ pub enum OllamaError {
     /// A prompt contribution of the plan has no stored text.
     #[error(transparent)]
     UnresolvedContribution(#[from] UnresolvedContribution),
+
+    /// Multimodal inline image validation, size-cap, digest, or payload lookup failed fail-closed.
+    #[error("image encoding error: {0}")]
+    ImageEncode(#[from] ImageEncodeError),
 
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
@@ -100,16 +111,67 @@ impl From<LogicalCallIdsExhausted> for OllamaError {
     }
 }
 
+impl From<StreamReceiverClosed> for OllamaError {
+    fn from(_: StreamReceiverClosed) -> Self {
+        Self::StreamReceiverClosed
+    }
+}
+
 impl From<OllamaError> for SdkError {
     fn from(err: OllamaError) -> Self {
         match err {
             OllamaError::Broker(sdk_err) => sdk_err,
             OllamaError::Contract(contract_err) => Self::Contract(contract_err),
             OllamaError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            OllamaError::HttpStatus {
+                status,
+                ref body_excerpt,
+                retryable,
+                retry_after,
+            } => {
+                let context_overflow = is_ollama_context_overflow(status, body_excerpt);
+                Self::ProviderRejected {
+                    status,
+                    retryable,
+                    retry_after,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            OllamaError::ImageEncode(img_err) => match img_err {
+                ImageEncodeError::UnsupportedMediaType { .. }
+                | ImageEncodeError::EmptyPayload { .. }
+                | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::NotContentAddressed { .. } => {
+                    Self::InvalidArgument(img_err.to_string())
+                }
+                ImageEncodeError::MissingPayload { .. } => Self::NotFound(img_err.to_string()),
+                ImageEncodeError::DigestMismatch(_) => Self::Internal(img_err.to_string()),
+            },
             OllamaError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
-            other => Self::Internal(other.to_string()),
+            OllamaError::MalformedNativeCorrelation { .. }
+            | OllamaError::ProviderStreamError { .. }
+            | OllamaError::LineLimitExceeded { .. }
+            | OllamaError::MalformedResponse(_)
+            | OllamaError::IdOverflow(_)
+            | OllamaError::UnresolvedContribution(_)
+            | OllamaError::Json(_) => Self::Internal(err.to_string()),
         }
     }
+}
+
+pub(crate) fn is_ollama_context_overflow(status: u16, body_excerpt: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+
+    let lower = body_excerpt.to_ascii_lowercase();
+    lower.contains("exceeds the available context size")
+        || lower.contains("context length")
+        || lower.contains("exceeds the context")
+        || lower.contains("maximum context")
+        || lower.contains("prompt is too long")
+        || lower.contains("too many tokens")
 }
