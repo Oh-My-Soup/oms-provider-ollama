@@ -23,10 +23,11 @@
 //! - **Multimodal `ImageRef` & `ModelRequestOptions` (`encode.rs`, `config.rs`)**:
 //!   Resolves canonical `ContentBlock::ImageRef` blocks in both user and tool-result messages
 //!   through [`ImagePayloadResolver`] into Ollama's native `message.images` raw-base64 array
-//!   (falling back to `[image_ref: ...]` placeholder text when no resolver is configured, when
-//!   vision is disabled on the config, or when an image has an unsupported MIME type or is
-//!   empty/missing/oversized, while failing closed on non-content-addressed refs and digest
-//!   mismatches) and implements [`oms_sdk::Provider::stream_turn_with_options`] mapping
+//!   within the limits of one request, newest first (falling back to `[image_ref: ...]` placeholder
+//!   text when an image does not fit, when no resolver is configured, when vision is disabled on the
+//!   config, or when an image has an unsupported MIME type or is empty, missing, oversized or not
+//!   content-addressed, while failing closed on digest mismatches)
+//!   and implements [`oms_sdk::Provider::stream_turn_with_options`] mapping
 //!   `SamplingParams` (`temperature`, `top_p`, `top_k`, `max_output_tokens` -> `num_predict`,
 //!   `stop_sequences` -> `stop`).
 //! - **RFC-0001 B4 & B5 Enforcement**: Leaves the native call ID empty when Ollama omits it and
@@ -55,8 +56,9 @@ pub use config::{
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedImageBlock, EncodedOllamaRequest, ImageEncodeError,
     ImagePayloadLookup, ImagePayloadResolver, InMemoryContributionResolver,
-    InMemoryImagePayloadResolver, compute_projection_digest, effective_model,
-    encode_ollama_chat_request, encode_ollama_chat_request_with_options, encode_ollama_tool,
+    InMemoryImagePayloadResolver, OLLAMA_MAX_REQUEST_IMAGE_BASE64_BYTES, OLLAMA_MAX_REQUEST_IMAGES,
+    compute_projection_digest, effective_model, encode_ollama_chat_request,
+    encode_ollama_chat_request_with_options, encode_ollama_tool,
 };
 pub use error::{MalformedCorrelationKind, OllamaError};
 pub use parse::{

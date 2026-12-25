@@ -9,8 +9,9 @@
 //!   lifecycle events.
 //! - Native multimodal `ImageRef` wire encoding (`message.images: ["<raw-base64>"]`) for both
 //!   user messages and tool results, placeholder fallback when no resolver is configured, when
-//!   `supports_vision` is `Some(false)`, or when an image is unsupported, oversized, empty, or
-//!   missing, and fail-closed rejection on non-content-addressed refs and tampered digests.
+//!   `supports_vision` is `Some(false)`, or when an image is unsupported, oversized, empty,
+//!   missing or not content-addressed, the limits of one request, and fail-closed rejection of
+//!   tampered digests.
 //! - `ModelRequestOptions` encoding (`SamplingParams`, `CacheRetention`, `ServiceTier`) and
 //!   explicit `OllamaChatConfig::keep_alive` through `Provider::stream_turn_with_options`.
 
@@ -29,16 +30,16 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
-    ContentBlock, ContentDigest, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse,
-    LogicalCallId, MessageRole, ModelRequestOptions, ModelRole, ProviderAccountAffinity,
-    ProviderEvent, ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, RunId,
-    SamplingParams, SecretHandleId, ServiceTier, SessionId, ToolCallSpec, ToolDescriptor,
-    ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    CapabilityEpoch, ContentBlock, ContentDigest, ExecutionOwner, HttpBrokerRequest,
+    HttpBrokerResponse, LeaseEpoch, LogicalCallId, MessageRole, ModelRequestOptions, ModelRole,
+    PolicyEpoch, ProviderAccountAffinity, ProviderEvent, ProviderFinishReason, ProviderRequestPlan,
+    RedirectPolicy, RunId, SamplingParams, SecretHandleId, ServiceTier, SessionId, ToolCallSpec,
+    ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_ollama::{
-    EncodeOptions, FixedClock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
-    InMemoryImagePayloadResolver, OllamaChatConfig, OllamaChatProvider, OllamaError, RetryPolicy,
-    encode_ollama_chat_request_with_options,
+    AtomicEpochProvider, EncodeOptions, EpochProvider, EpochSnapshot, FixedClock, ImageEncodeError,
+    ImagePayloadLookup, ImagePayloadResolver, InMemoryImagePayloadResolver, OllamaChatConfig,
+    OllamaChatProvider, OllamaError, RetryPolicy, encode_ollama_chat_request_with_options,
 };
 use oms_provider_support::{MAX_INLINE_IMAGE_BYTES, encode_base64, estimate_plan_tokens};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
@@ -310,6 +311,101 @@ impl ImagePayloadResolver for StubTooLargeResolver {
             byte_len: self.reported_bytes,
         }
     }
+}
+
+/// Refuses every request with HTTP 503 and replaces the lease of the session meanwhile.
+struct LeaseReplacingBroker {
+    epochs: Arc<AtomicEpochProvider>,
+    seen: Mutex<Vec<LeaseEpoch>>,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for LeaseReplacingBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        self.seen.lock().unwrap().push(req.lease_epoch);
+
+        let current = self.epochs.current_epochs();
+        self.epochs.set(EpochSnapshot {
+            lease_epoch: LeaseEpoch::new(current.lease_epoch.as_u64() + 1),
+            ..current
+        });
+        Ok(HttpBrokerResponse {
+            status: 503,
+            headers: BTreeMap::new(),
+            body: b"{\"error\":\"overloaded\"}".to_vec(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_keeps_the_epochs_of_the_turn() {
+    let epochs = Arc::new(AtomicEpochProvider::new(EpochSnapshot {
+        lease_epoch: LeaseEpoch::new(10),
+        policy_epoch: PolicyEpoch::new(3),
+        capability_epoch: CapabilityEpoch::new(7),
+    }));
+    let broker = Arc::new(LeaseReplacingBroker {
+        epochs: epochs.clone(),
+        seen: Mutex::default(),
+    });
+    let config = OllamaChatConfig::new(
+        None,
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-epochs").unwrap(),
+    )
+    .with_retry_policy(RetryPolicy::default().with_max_attempts(2));
+    let provider = OllamaChatProvider::new(config, broker.clone())
+        .unwrap()
+        .with_epoch_provider(epochs);
+
+    let (tx, _rx) = mpsc::channel(8);
+    provider
+        .stream_turn_typed(simple_user_plan("retry"), tx)
+        .await
+        .unwrap_err();
+    assert_eq!(*broker.seen.lock().unwrap(), [LeaseEpoch::new(10); 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_too_long_prompt_is_not_retried_even_when_a_header_asks_for_it() {
+    let broker = Arc::new(ScriptedRetryBroker::default());
+    for _ in 0..2 {
+        broker.push_http(
+            400,
+            &[("x-should-retry", "true")],
+            vec![Ok(
+                br#"{"error":"the input length exceeds the context length"}"#.to_vec(),
+            )],
+        );
+    }
+    let config = OllamaChatConfig::new(
+        None,
+        "qwen3:32b",
+        ProviderAccountAffinity::new("acct-overflow").unwrap(),
+    )
+    .with_retry_policy(RetryPolicy::default().with_max_attempts(2));
+    let provider = OllamaChatProvider::new(config, broker.clone()).unwrap();
+
+    let (tx, _rx) = mpsc::channel(8);
+    let error = provider
+        .stream_turn(simple_user_plan("too long"), tx)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SdkError::ProviderRejected {
+                status: 400,
+                retryable: false,
+                context_overflow: true,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(broker.attempt_count(), 1);
 }
 
 // ============================================================================
@@ -1274,7 +1370,7 @@ async fn multimodal_image_encoding_degrades_unavailable_and_rejects_tampered_dig
     );
 
     // 3. Oversized (> 20 MiB), empty, and missing payloads degrade to placeholder text;
-    //    non-content-addressed refs and SHA-256 digest mismatches stay fail-closed.
+    //    so do refs that are not content-addressed. SHA-256 digest mismatches stay fail-closed.
     let mut mem_resolver = InMemoryImagePayloadResolver::new();
     let big_ref = BlobRef::new("blob:twenty-mib-plus-one").unwrap();
     mem_resolver.insert(big_ref.clone(), vec![0xAA; MAX_INLINE_IMAGE_BYTES + 1]);
@@ -1321,16 +1417,16 @@ async fn multimodal_image_encoding_degrades_unavailable_and_rejects_tampered_dig
         format!("[image_ref: image/gif {missing_ref}]")
     );
 
-    assert!(matches!(
-        encode_ollama_chat_request_with_options(
-            &cfg,
-            &image_plan(unhashed_ref, "image/png"),
-            &mem_opts
-        ),
-        Err(OllamaError::ImageEncode(
-            ImageEncodeError::NotContentAddressed { .. }
-        ))
-    ));
+    let unhashed_encoded = encode_ollama_chat_request_with_options(
+        &cfg,
+        &image_plan(unhashed_ref.clone(), "image/png"),
+        &mem_opts,
+    )
+    .unwrap();
+    assert_eq!(
+        unhashed_encoded.body["messages"][0]["content"],
+        format!("[image_ref: image/png {unhashed_ref}]")
+    );
 
     assert!(matches!(
         encode_ollama_chat_request_with_options(
@@ -1342,6 +1438,99 @@ async fn multimodal_image_encoding_degrades_unavailable_and_rejects_tampered_dig
             _
         )))
     ));
+}
+
+#[test]
+fn one_request_has_at_most_twenty_images_and_the_newest_are_sent() {
+    let bytes = b"\x89PNG\r\n\x1a\ncount".to_vec();
+    let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(blob_ref.clone(), bytes);
+
+    let image = ContentBlock::ImageRef {
+        blob_ref: blob_ref.clone(),
+        media_type: "image/png".to_owned(),
+    };
+    let mut tool_message = user_message(
+        2,
+        vec![ContentBlock::ToolResult(ToolResultBlock {
+            logical_call_id: LogicalCallId::new(1),
+            provider_call_id: None,
+            provider_item_id: None,
+            tool_name: "screenshots".to_owned(),
+            outcome: ToolOutcome::Completed {
+                output: ToolOutput {
+                    content_blocks: vec![image.clone(); 19],
+                    details_json: Value::Null,
+                    is_error: false,
+                    artifacts: Vec::new(),
+                },
+            },
+        })],
+    );
+    tool_message.role = MessageRole::Tool;
+    let messages = vec![user_message(1, vec![image.clone(), image]), tool_message];
+
+    let config = OllamaChatConfig::new(
+        None,
+        "qwen2.5vl:7b",
+        ProviderAccountAffinity::new("acct-image-count").unwrap(),
+    );
+    let encoded = encode_ollama_chat_request_with_options(
+        &config,
+        &make_plan(1, "qwen2.5vl:7b", messages),
+        &EncodeOptions::new().with_image_resolver(&resolver),
+    )
+    .unwrap();
+
+    let user = &encoded.body["messages"][0];
+    assert_eq!(user["images"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        user["content"],
+        format!("[image_ref: image/png {blob_ref}]")
+    );
+    let tool = &encoded.body["messages"][1];
+    assert_eq!(tool["images"].as_array().unwrap().len(), 19);
+}
+
+#[test]
+fn the_images_of_one_request_have_a_total_size_limit() {
+    let small = b"\x89PNG\r\n\x1a\nsmall".to_vec();
+    let middle = vec![0x44u8; 12 * 1024 * 1024];
+    let newest = vec![0x55u8; 12 * 1024 * 1024];
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    let [small_ref, middle_ref, newest_ref] = [&small, &middle, &newest].map(|bytes| {
+        let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(bytes));
+        resolver.insert(blob_ref.clone(), bytes.clone());
+        blob_ref
+    });
+    let images = [&small_ref, &middle_ref, &newest_ref]
+        .map(|blob_ref| ContentBlock::ImageRef {
+            blob_ref: blob_ref.clone(),
+            media_type: "image/png".to_owned(),
+        })
+        .to_vec();
+
+    let config = OllamaChatConfig::new(
+        None,
+        "qwen2.5vl:7b",
+        ProviderAccountAffinity::new("acct-image-size").unwrap(),
+    );
+    let encoded = encode_ollama_chat_request_with_options(
+        &config,
+        &make_plan(1, "qwen2.5vl:7b", vec![user_message(1, images)]),
+        &EncodeOptions::new().with_image_resolver(&resolver),
+    )
+    .unwrap();
+
+    let message = &encoded.body["messages"][0];
+    assert_eq!(
+        message["content"],
+        format!("[image_ref: image/png {middle_ref}]")
+    );
+    let sent = message["images"].as_array().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0] == encode_base64(&small) && sent[1] == encode_base64(&newest));
 }
 
 #[tokio::test]

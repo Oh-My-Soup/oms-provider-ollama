@@ -21,14 +21,14 @@ use tokio::sync::mpsc;
 
 use crate::{
     config::{
-        Clock, EpochProvider, LogicalCallIdAllocator, OllamaChatConfig, PROVIDER_MODULE_ID,
-        StaticEpochProvider, SystemClock, ThinkingCallback,
+        Clock, EpochProvider, EpochSnapshot, LogicalCallIdAllocator, OllamaChatConfig,
+        PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock, ThinkingCallback,
     },
     encode::{
         ContributionResolver, EncodeOptions, EncodedOllamaRequest,
         encode_ollama_chat_request_with_options,
     },
-    error::OllamaError,
+    error::{OllamaError, is_ollama_context_overflow},
     parse::{OllamaNdjsonParser, ParseContext},
 };
 
@@ -133,6 +133,14 @@ impl OllamaChatProvider {
         &self,
         encoded: &EncodedOllamaRequest,
     ) -> Result<HttpBrokerRequest, OllamaError> {
+        Ok(self.build_http_request_with_epochs(encoded, self.epoch_provider.current_epochs()))
+    }
+
+    fn build_http_request_with_epochs(
+        &self,
+        encoded: &EncodedOllamaRequest,
+        epochs: EpochSnapshot,
+    ) -> HttpBrokerRequest {
         let mut headers = BTreeMap::new();
         for (name, val) in &self.config.custom_headers {
             let lower = name.trim().to_ascii_lowercase();
@@ -157,7 +165,6 @@ impl OllamaChatProvider {
             "application/x-ndjson, application/json".to_owned(),
         );
 
-        let epochs = self.epoch_provider.current_epochs();
         let (secret_handle, credential_header, credential_prefix) = match &self.config.secret_handle
         {
             Some(handle) => (
@@ -172,7 +179,7 @@ impl OllamaChatProvider {
             account: self.config.account_affinity.clone(),
         });
 
-        Ok(HttpBrokerRequest {
+        HttpBrokerRequest {
             method: "POST".to_owned(),
             url: self.config.endpoint_url.clone(),
             headers,
@@ -186,7 +193,7 @@ impl OllamaChatProvider {
             lease_epoch: epochs.lease_epoch,
             policy_epoch: epochs.policy_epoch,
             capability_epoch: epochs.capability_epoch,
-        })
+        }
     }
 
     /// Compute provider-specific [`ProjectionConstraints`] preserving atomic
@@ -246,6 +253,8 @@ impl OllamaChatProvider {
         }
 
         let encoded = encode_ollama_chat_request_with_options(&self.config, &plan, &encode_opts)?;
+        // A retry must not run under an authorization that is newer than the turn.
+        let epochs = self.epoch_provider.current_epochs();
 
         run_pre_delta_turn(
             &self.config.retry_policy,
@@ -261,7 +270,7 @@ impl OllamaChatProvider {
             },
             OllamaError::from,
             |_attempt, ack_tracker| {
-                self.execute_single_attempt(plan.turn_id, &encoded, &event_tx, ack_tracker)
+                self.execute_single_attempt(plan.turn_id, &encoded, epochs, &event_tx, ack_tracker)
             },
         )
         .await
@@ -271,6 +280,7 @@ impl OllamaChatProvider {
         &self,
         turn_id: TurnId,
         encoded: &EncodedOllamaRequest,
+        epochs: EpochSnapshot,
         event_tx: &mpsc::Sender<ProviderEvent>,
         ack_tracker: TurnAckTracker,
     ) -> PreDeltaAttemptOutcome<PendingTurnCommit, OllamaError> {
@@ -278,10 +288,7 @@ impl OllamaChatProvider {
             return PreDeltaAttemptOutcome::FatalError(OllamaError::StreamReceiverClosed);
         }
 
-        let http_req = match self.build_http_request(encoded) {
-            Ok(req) => req,
-            Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
-        };
+        let http_req = self.build_http_request_with_epochs(encoded, epochs);
 
         let stream_resp = match self.http_broker.execute_http_stream(http_req).await {
             Ok(resp) => resp,
@@ -304,8 +311,11 @@ impl OllamaChatProvider {
                     retry_after: None,
                 });
             }
+            // `x-should-retry` can mark any status as retryable, but the same prompt is too long
+            // again.
+            let context_overflow = is_ollama_context_overflow(status, &body_excerpt);
             return match outcome {
-                RetryableHttpOutcome::Retryable { retry_after, .. } => {
+                RetryableHttpOutcome::Retryable { retry_after, .. } if !context_overflow => {
                     PreDeltaAttemptOutcome::RetryableError {
                         error: OllamaError::HttpStatus {
                             status,
@@ -317,7 +327,9 @@ impl OllamaChatProvider {
                         retry_after,
                     }
                 }
-                RetryableHttpOutcome::Success | RetryableHttpOutcome::NonRetryable { .. } => {
+                RetryableHttpOutcome::Retryable { .. }
+                | RetryableHttpOutcome::Success
+                | RetryableHttpOutcome::NonRetryable { .. } => {
                     PreDeltaAttemptOutcome::FatalError(OllamaError::HttpStatus {
                         status,
                         body_excerpt,

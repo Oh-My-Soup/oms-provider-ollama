@@ -129,7 +129,7 @@ impl From<OllamaError> for SdkError {
                 retryable,
                 retry_after,
             } => {
-                let context_overflow = status == 400 && is_ollama_context_overflow(body_excerpt);
+                let context_overflow = is_ollama_context_overflow(status, body_excerpt);
                 Self::ProviderRejected {
                     status,
                     retryable,
@@ -162,7 +162,11 @@ impl From<OllamaError> for SdkError {
     }
 }
 
-fn is_ollama_context_overflow(body_excerpt: &str) -> bool {
+pub(crate) fn is_ollama_context_overflow(status: u16, body_excerpt: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+
     let lower = body_excerpt.to_ascii_lowercase();
     lower.contains("exceeds the available context size")
         || lower.contains("context length")
