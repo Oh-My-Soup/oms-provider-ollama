@@ -1,7 +1,7 @@
 //! Configuration, URL normalization and reasoning effort mapping (`map_ollama_think`) for
 //! `oms-provider-ollama` (RFC-0001 v5 §4.3, §4.4 Slot 1, R19, B5).
 
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap};
 
 use oms_contracts::{
     ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
@@ -12,7 +12,7 @@ pub use oms_sdk::{
     SystemClock,
 };
 use serde::{Deserialize, Serialize, Serializer};
-use url::Url;
+use url::{SyntaxViolation, Url};
 
 use crate::error::OllamaError;
 
@@ -46,17 +46,103 @@ pub const DEFAULT_MAX_NDJSON_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Normalize an Ollama base URL and append `/api/chat`:
 /// - Defaults to `http://127.0.0.1:11434` when `None` or blank (pass `Some("https://ollama.com")`
 ///   explicitly for Ollama Cloud).
-/// - Strips trailing `/` and trailing `/api` (or `/api/chat`) before appending `/api/chat`.
+/// - Parses and validates the base URL (requiring `http`/`https`, a host, exact `://` authority
+///   syntax, and no userinfo, query, fragment, or path traversal) before stripping trailing `/` and
+///   trailing `/api` (or `/api/chat`) from its path and appending `/api/chat`.
+/// - Leaves invalid or rejected base URLs trimmed and unmodified so [`OllamaChatConfig::validate`]
+///   rejects them fail-closed instead of rewriting them into a different host or query.
 pub fn normalize_base_url(base_url: Option<&str>) -> String {
     let raw = base_url.map(str::trim).filter(|url| !url.is_empty());
     let base = raw.unwrap_or(DEFAULT_OLLAMA_LOCAL_BASE_URL);
-    let mut trimmed = base.trim_end_matches('/');
-    if let Some(without_chat) = trimmed.strip_suffix("/api/chat") {
-        trimmed = without_chat.trim_end_matches('/');
-    } else if let Some(without_api) = trimmed.strip_suffix("/api") {
-        trimmed = without_api.trim_end_matches('/');
+    // Leave invalid base URLs unmodified so `OllamaChatConfig::validate` rejects them fail-closed.
+    let Ok(mut parsed) = parse_validated_ollama_url(base) else {
+        return base.to_owned();
+    };
+    let mut path = parsed.path().trim_end_matches('/');
+    if let Some(without_chat) = path.strip_suffix("/api/chat") {
+        path = without_chat.trim_end_matches('/');
+    } else if let Some(without_api) = path.strip_suffix("/api") {
+        path = without_api.trim_end_matches('/');
     }
-    format!("{trimmed}/api/chat")
+    let normalized_path = format!("{path}/api/chat");
+    parsed.set_path(&normalized_path);
+    parsed.into()
+}
+
+fn parse_validated_ollama_url(raw: &str) -> Result<Url, OllamaError> {
+    let violation = Cell::new(None);
+    let log_violation = |found: SyntaxViolation| {
+        if violation.get().is_none() {
+            violation.set(Some(found));
+        }
+    };
+    // The URL is not shown, because it can contain a password or a key.
+    let parsed = Url::options()
+        .syntax_violation_callback(Some(&log_violation))
+        .parse(raw)
+        .map_err(|error| {
+            OllamaError::InvalidConfig(format!("invalid Ollama endpoint_url: {error}"))
+        })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(OllamaError::InvalidConfig(format!(
+            "unsupported Ollama URL scheme `{}`; expected http or https",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(OllamaError::InvalidConfig(
+            "Ollama endpoint_url must not contain embedded userinfo".to_owned(),
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(OllamaError::InvalidConfig(
+            "Ollama endpoint_url is missing a host".to_owned(),
+        ));
+    }
+    if let Some(found) = violation.get() {
+        return match found {
+            SyntaxViolation::EmbeddedCredentials | SyntaxViolation::UnencodedAtSign => {
+                Err(OllamaError::InvalidConfig(
+                    "Ollama endpoint_url must not contain embedded userinfo".to_owned(),
+                ))
+            }
+            SyntaxViolation::ExpectedDoubleSlash => Err(OllamaError::InvalidConfig(
+                "invalid Ollama endpoint_url: expected `://` followed by a host".to_owned(),
+            )),
+            other => Err(OllamaError::InvalidConfig(format!(
+                "invalid Ollama endpoint_url: {}",
+                other.description()
+            ))),
+        };
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(OllamaError::InvalidConfig(
+            "Ollama endpoint_url must not contain query parameters or fragments".to_owned(),
+        ));
+    }
+    if has_path_traversal(raw, parsed.path()) {
+        return Err(OllamaError::InvalidConfig(
+            "Ollama endpoint_url path must not contain traversal segments".to_owned(),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn has_path_traversal(raw: &str, parsed_path: &str) -> bool {
+    let raw_path = raw
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map_or("", |(_, path)| path);
+    let lower_raw_path = raw_path.to_ascii_lowercase();
+    let lower_parsed_path = parsed_path.to_ascii_lowercase();
+    raw_path.split('/').any(|segment| segment == "..")
+        || parsed_path.split('/').any(|segment| segment == "..")
+        || lower_raw_path.contains("%2e")
+        || lower_raw_path.contains("%2f")
+        || lower_raw_path.contains("%5c")
+        || lower_parsed_path.contains("%2e")
+        || lower_parsed_path.contains("%2f")
+        || lower_parsed_path.contains("%5c")
 }
 
 /// Family of `model` for the replay compatibility key: the name without its tag, such as `qwen3`
@@ -321,19 +407,10 @@ impl OllamaChatConfig {
 
     /// Validate structural and security invariants (RFC-0001 R19, B5).
     pub fn validate(&self) -> Result<(), OllamaError> {
-        // The URL is not shown, because it can contain a password or a key.
-        let parsed = Url::parse(self.endpoint_url.trim()).map_err(|error| {
-            OllamaError::InvalidConfig(format!("invalid Ollama endpoint_url: {error}"))
-        })?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(OllamaError::InvalidConfig(format!(
-                "unsupported Ollama URL scheme `{}`; expected http or https",
-                parsed.scheme()
-            )));
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
+        let parsed = parse_validated_ollama_url(self.endpoint_url.trim())?;
+        if !parsed.path().ends_with("/api/chat") {
             return Err(OllamaError::InvalidConfig(
-                "Ollama endpoint_url must not contain embedded userinfo".to_owned(),
+                "Ollama endpoint_url path must end with `/api/chat`".to_owned(),
             ));
         }
         if self.model.trim().is_empty() {
