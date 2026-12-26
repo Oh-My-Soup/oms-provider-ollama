@@ -76,9 +76,26 @@ impl RequestImages {
     }
 }
 
+/// Whether `messages` contain an image that the Ollama encoder can send.
+pub(super) fn has_image_slots(messages: &[CanonicalMessage]) -> bool {
+    visit_image_slots(messages, |_, _, _| true)
+}
+
 /// Images that the encoder can send, oldest first.
 fn image_slots(messages: &[CanonicalMessage]) -> Vec<(ImageSlot, &BlobRef, &str)> {
     let mut slots = Vec::new();
+    visit_image_slots(messages, |slot, blob_ref, media_type| {
+        slots.push((slot, blob_ref, media_type));
+        false
+    });
+    slots
+}
+
+/// Visit images in message order, stopping when `visitor` returns true.
+fn visit_image_slots<'a>(
+    messages: &'a [CanonicalMessage],
+    mut visitor: impl FnMut(ImageSlot, &'a BlobRef, &'a str) -> bool,
+) -> bool {
     for (message, msg) in messages.iter().enumerate() {
         for (block, content) in msg.content.iter().enumerate() {
             let slot = ImageSlot {
@@ -86,18 +103,20 @@ fn image_slots(messages: &[CanonicalMessage]) -> Vec<(ImageSlot, &BlobRef, &str)
                 block,
                 tool_result_part: None,
             };
-            push_image_slots(msg.role, content, slot, &mut slots);
+            if visit_content_image_slots(msg.role, content, slot, &mut visitor) {
+                return true;
+            }
         }
     }
-    slots
+    false
 }
 
-fn push_image_slots<'a>(
+fn visit_content_image_slots<'a>(
     role: MessageRole,
     content: &'a ContentBlock,
     slot: ImageSlot,
-    slots: &mut Vec<(ImageSlot, &'a BlobRef, &'a str)>,
-) {
+    visitor: &mut impl FnMut(ImageSlot, &'a BlobRef, &'a str) -> bool,
+) -> bool {
     match (role, content) {
         (
             MessageRole::User,
@@ -105,30 +124,35 @@ fn push_image_slots<'a>(
                 blob_ref,
                 media_type,
             },
-        ) => slots.push((slot, blob_ref, media_type)),
+        ) => visitor(slot, blob_ref, media_type),
         (
             MessageRole::Tool,
             ContentBlock::ToolResult(ToolResultBlock {
                 outcome: ToolOutcome::Completed { output },
                 ..
             }),
-        ) => {
-            let parts = output.content_blocks.iter().enumerate();
-            slots.extend(parts.filter_map(|(part, block)| match block {
-                ContentBlock::ImageRef {
+        ) => output
+            .content_blocks
+            .iter()
+            .enumerate()
+            .any(|(part, block)| {
+                let ContentBlock::ImageRef {
                     blob_ref,
                     media_type,
-                } => {
-                    let slot = ImageSlot {
+                } = block
+                else {
+                    return false;
+                };
+                visitor(
+                    ImageSlot {
                         tool_result_part: Some(part),
                         ..slot
-                    };
-                    Some((slot, blob_ref, media_type.as_str()))
-                }
-                _ => None,
-            }));
-        }
-        _ => {}
+                    },
+                    blob_ref,
+                    media_type,
+                )
+            }),
+        _ => false,
     }
 }
 

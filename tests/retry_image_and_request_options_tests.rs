@@ -38,8 +38,9 @@ use oms_contracts::{
 };
 use oms_provider_ollama::{
     AtomicEpochProvider, EncodeOptions, EpochProvider, EpochSnapshot, FixedClock, ImageEncodeError,
-    ImagePayloadLookup, ImagePayloadResolver, InMemoryImagePayloadResolver, OllamaChatConfig,
-    OllamaChatProvider, OllamaError, RetryPolicy, encode_ollama_chat_request_with_options,
+    ImagePayloadLookup, ImagePayloadResolver, InMemoryImagePayloadResolver,
+    MAX_OLLAMA_SHOW_RESPONSE_BYTES, OllamaChatConfig, OllamaChatProvider, OllamaError, RetryPolicy,
+    encode_ollama_chat_request_with_options,
 };
 use oms_provider_support::{MAX_INLINE_IMAGE_BYTES, encode_base64, estimate_plan_tokens};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
@@ -51,7 +52,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Notify, mpsc},
+    sync::{Notify, Semaphore, mpsc},
     time::Instant,
 };
 use url::Url;
@@ -201,11 +202,25 @@ enum ScriptedStep {
     },
 }
 
+enum ScriptedProbeStep {
+    BrokerError(SdkError),
+    HttpStream {
+        status: u16,
+        headers: BTreeMap<String, String>,
+        final_url: String,
+        redirect_count: u8,
+        chunks: Vec<Result<Vec<u8>, SdkError>>,
+    },
+}
+
 #[derive(Default)]
 struct ScriptedRetryBroker {
     steps: Mutex<VecDeque<ScriptedStep>>,
     attempts: AtomicUsize,
     on_attempt: Option<Arc<Notify>>,
+    probe_responses: Mutex<VecDeque<ScriptedProbeStep>>,
+    probe_requests: Mutex<Vec<HttpBrokerRequest>>,
+    stream_requests: Mutex<Vec<HttpBrokerRequest>>,
 }
 
 impl ScriptedRetryBroker {
@@ -214,6 +229,9 @@ impl ScriptedRetryBroker {
             steps: Mutex::new(VecDeque::new()),
             attempts: AtomicUsize::new(0),
             on_attempt: Some(notify),
+            probe_responses: Mutex::new(VecDeque::new()),
+            probe_requests: Mutex::new(Vec::new()),
+            stream_requests: Mutex::new(Vec::new()),
         }
     }
 
@@ -244,6 +262,41 @@ impl ScriptedRetryBroker {
             });
     }
 
+    fn push_probe(&self, response: Result<HttpBrokerResponse, SdkError>) {
+        let step = match response {
+            Ok(response) => ScriptedProbeStep::HttpStream {
+                status: response.status,
+                headers: response.headers,
+                final_url: response.final_url,
+                redirect_count: response.redirect_count,
+                chunks: vec![Ok(response.body)],
+            },
+            Err(error) => ScriptedProbeStep::BrokerError(error),
+        };
+        self.probe_responses.lock().unwrap().push_back(step);
+    }
+
+    fn push_probe_stream(&self, status: u16, chunks: Vec<Result<Vec<u8>, SdkError>>) {
+        self.probe_responses
+            .lock()
+            .unwrap()
+            .push_back(ScriptedProbeStep::HttpStream {
+                status,
+                headers: BTreeMap::new(),
+                final_url: "http://127.0.0.1:11434/api/show".to_owned(),
+                redirect_count: 0,
+                chunks,
+            });
+    }
+
+    fn probe_requests(&self) -> Vec<HttpBrokerRequest> {
+        self.probe_requests.lock().unwrap().clone()
+    }
+
+    fn stream_requests(&self) -> Vec<HttpBrokerRequest> {
+        self.stream_requests.lock().unwrap().clone()
+    }
+
     fn attempt_count(&self) -> usize {
         self.attempts.load(Ordering::SeqCst)
     }
@@ -252,15 +305,49 @@ impl ScriptedRetryBroker {
 #[async_trait]
 impl HttpCredentialBroker for ScriptedRetryBroker {
     async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
-        Err(SdkError::Internal(
-            "streaming transport expected".to_owned(),
-        ))
+        panic!("scripted broker requests must use streaming HTTP")
     }
 
     async fn execute_http_stream(
         &self,
         req: HttpBrokerRequest,
     ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        if req.url.ends_with("/api/show") {
+            self.probe_requests.lock().unwrap().push(req);
+            let step = self
+                .probe_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    ScriptedProbeStep::BrokerError(SdkError::Internal(
+                        "no scripted capability probe".to_owned(),
+                    ))
+                });
+            return match step {
+                ScriptedProbeStep::BrokerError(error) => Err(error),
+                ScriptedProbeStep::HttpStream {
+                    status,
+                    headers,
+                    final_url,
+                    redirect_count,
+                    chunks,
+                } => {
+                    let (sender, receiver) = mpsc::channel(chunks.len().max(1));
+                    for chunk in chunks {
+                        sender.try_send(chunk).unwrap();
+                    }
+                    Ok(HttpBrokerStreamResponse {
+                        status,
+                        headers,
+                        final_url,
+                        redirect_count,
+                        chunks: receiver,
+                    })
+                }
+            };
+        }
+        self.stream_requests.lock().unwrap().push(req.clone());
         self.attempts.fetch_add(1, Ordering::SeqCst);
         if let Some(ref notify) = self.on_attempt {
             notify.notify_one();
@@ -291,6 +378,68 @@ impl HttpCredentialBroker for ScriptedRetryBroker {
                 })
             }
         }
+    }
+}
+
+struct BlockingProbeBroker {
+    count: AtomicUsize,
+    started: Notify,
+    release: Semaphore,
+}
+
+impl BlockingProbeBroker {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            started: Notify::new(),
+            release: Semaphore::new(0),
+        }
+    }
+
+    async fn wait_for_probe_count(&self, expected: usize) {
+        while self.count.load(Ordering::SeqCst) < expected {
+            self.started.notified().await;
+        }
+    }
+
+    fn release_probes(&self, count: usize) {
+        self.release.add_permits(count);
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for BlockingProbeBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        panic!("blocking broker requests must use streaming HTTP")
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let body = if req.url.ends_with("/api/show") {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            let permit = self
+                .release
+                .acquire()
+                .await
+                .map_err(|_| SdkError::Internal("probe release closed".to_owned()))?;
+            permit.forget();
+            br#"{"capabilities":["vision"]}"#.to_vec()
+        } else {
+            b"{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                .to_vec()
+        };
+        let (sender, chunks) = mpsc::channel(1);
+        sender.try_send(Ok(body)).unwrap();
+        Ok(HttpBrokerStreamResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            final_url: req.url,
+            redirect_count: 0,
+            chunks,
+        })
     }
 }
 
@@ -1241,7 +1390,8 @@ async fn multimodal_user_images_encode_as_ollama_raw_base64_array_over_http() {
         Some(&base_url),
         "qwen2.5vl:7b",
         ProviderAccountAffinity::new("acct-vision").unwrap(),
-    );
+    )
+    .with_supports_vision(true);
     let provider = OllamaChatProvider::new(cfg, broker)
         .unwrap()
         .with_image_resolver(Arc::new(resolver));
@@ -2453,4 +2603,605 @@ async fn dropped_event_receiver_stops_a_running_request() {
             .unwrap_err();
         assert_eq!(error, OllamaError::StreamReceiverClosed);
     }
+}
+
+fn capability_status_response(status: u16, body: Vec<u8>) -> HttpBrokerResponse {
+    HttpBrokerResponse {
+        status,
+        headers: BTreeMap::new(),
+        body,
+        final_url: "http://127.0.0.1:11434/api/show".to_owned(),
+        redirect_count: 0,
+    }
+}
+
+fn capability_response(body: Vec<u8>) -> HttpBrokerResponse {
+    capability_status_response(200, body)
+}
+
+fn capability_image_plan(turn_id: u64, model: &str, blob_ref: &BlobRef) -> ProviderRequestPlan {
+    make_plan(
+        turn_id,
+        model,
+        vec![user_message(
+            turn_id,
+            vec![ContentBlock::ImageRef {
+                blob_ref: blob_ref.clone(),
+                media_type: "image/png".to_owned(),
+            }],
+        )],
+    )
+}
+
+async fn run_capability_image_turn(
+    provider: &OllamaChatProvider,
+    broker: &ScriptedRetryBroker,
+    turn_id: u64,
+    model: &str,
+    blob_ref: &BlobRef,
+) -> Value {
+    let (tx, _rx) = mpsc::channel(8);
+    provider
+        .stream_turn_typed(capability_image_plan(turn_id, model, blob_ref), tx)
+        .await
+        .unwrap();
+    let stream_requests = broker.stream_requests();
+    serde_json::from_slice(&stream_requests.last().unwrap().body).unwrap()
+}
+
+async fn run_capability_probe_case(
+    configured_model: &str,
+    configured_support: Option<bool>,
+    request_model: &str,
+    probe: Result<HttpBrokerResponse, SdkError>,
+) -> (Arc<ScriptedRetryBroker>, Value, BlobRef) {
+    let bytes = b"\x89PNG\r\n\x1a\ncapability-probe".to_vec();
+    let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(blob_ref.clone(), bytes);
+
+    let broker = Arc::new(ScriptedRetryBroker::default());
+    broker.push_probe(probe);
+    broker.push_http(
+        200,
+        &[],
+        vec![Ok(
+            b"{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                .to_vec(),
+        )],
+    );
+    let mut config = OllamaChatConfig::new(
+        None,
+        configured_model,
+        ProviderAccountAffinity::new("acct-capability-probe").unwrap(),
+    );
+    if let Some(supports_vision) = configured_support {
+        config = config.with_supports_vision(supports_vision);
+    }
+    let provider =
+        OllamaChatProvider::new(config, Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>)
+            .unwrap()
+            .with_image_resolver(Arc::new(resolver));
+    let plan = make_plan(
+        100,
+        request_model,
+        vec![user_message(
+            100,
+            vec![ContentBlock::ImageRef {
+                blob_ref: blob_ref.clone(),
+                media_type: "image/png".to_owned(),
+            }],
+        )],
+    );
+    let (tx, _rx) = mpsc::channel(8);
+    provider.stream_turn_typed(plan, tx).await.unwrap();
+    let stream_requests = broker.stream_requests();
+    let wire = serde_json::from_slice(&stream_requests[0].body).unwrap();
+    (broker, wire, blob_ref)
+}
+
+#[tokio::test]
+async fn brokered_show_probe_controls_images_and_failures_degrade_to_placeholders() {
+    let (vision_broker, vision_wire, _) = run_capability_probe_case(
+        "private-vision",
+        None,
+        "private-vision",
+        Ok(capability_response(
+            br#"{"capabilities":["completion","vision"]}"#.to_vec(),
+        )),
+    )
+    .await;
+    assert!(vision_wire["messages"][0]["images"].is_array());
+    let vision_probes = vision_broker.probe_requests();
+    let probe = &vision_probes[0];
+    assert_eq!(probe.url, "http://127.0.0.1:11434/api/show");
+    assert_eq!(probe.redirect_policy, RedirectPolicy::DenyAll);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&probe.body).unwrap(),
+        json!({"model": "private-vision", "verbose": false})
+    );
+    assert_eq!(probe.timeout_ms, 10_000);
+
+    let mut redirected =
+        capability_response(br#"{"capabilities":["completion","vision"]}"#.to_vec());
+    redirected.redirect_count = 1;
+
+    for probe in [
+        Ok(capability_response(
+            br#"{"capabilities":["completion"]}"#.to_vec(),
+        )),
+        Ok(capability_response(
+            br#"{"capabilities":"vision"}"#.to_vec(),
+        )),
+        Ok(capability_response(vec![
+            b' ';
+            MAX_OLLAMA_SHOW_RESPONSE_BYTES + 1
+        ])),
+        Ok(redirected),
+        Err(SdkError::Internal("show unavailable".to_owned())),
+    ] {
+        let (_, wire, blob_ref) =
+            run_capability_probe_case("private-text", None, "private-text", probe).await;
+        assert_eq!(
+            wire["messages"][0]["content"],
+            format!("[image_ref: image/png {blob_ref}]")
+        );
+        assert!(wire["messages"][0].get("images").is_none());
+    }
+}
+
+#[tokio::test]
+async fn transient_show_failures_are_retried_on_a_later_turn() {
+    let transient_responses = [
+        Err(SdkError::Internal("show transport unavailable".to_owned())),
+        Err(SdkError::TimedOut("show timed out".to_owned())),
+        Ok(capability_status_response(
+            408,
+            br#"{"error":"request timeout"}"#.to_vec(),
+        )),
+        Ok(capability_status_response(
+            429,
+            br#"{"error":"rate limited"}"#.to_vec(),
+        )),
+        Ok(capability_status_response(
+            503,
+            br#"{"error":"restarting"}"#.to_vec(),
+        )),
+    ];
+
+    for (case, transient) in transient_responses.into_iter().enumerate() {
+        let bytes = format!("\u{89}PNG-transient-{case}").into_bytes();
+        let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
+        let mut resolver = InMemoryImagePayloadResolver::new();
+        resolver.insert(blob_ref.clone(), bytes);
+
+        let broker = Arc::new(ScriptedRetryBroker::default());
+        broker.push_probe(transient);
+        broker.push_probe(Ok(capability_response(
+            br#"{"capabilities":["completion","vision"]}"#.to_vec(),
+        )));
+        for _ in 0..2 {
+            broker.push_http(
+                200,
+                &[],
+                vec![Ok(
+                    b"{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                        .to_vec(),
+                )],
+            );
+        }
+        let provider = OllamaChatProvider::new(
+            OllamaChatConfig::new(
+                None,
+                "transient-vision",
+                ProviderAccountAffinity::new("acct-transient-probe").unwrap(),
+            ),
+            Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+        )
+        .unwrap()
+        .with_image_resolver(Arc::new(resolver));
+
+        let first = run_capability_image_turn(
+            &provider,
+            &broker,
+            110 + case as u64 * 2,
+            "transient-vision",
+            &blob_ref,
+        )
+        .await;
+        let second = run_capability_image_turn(
+            &provider,
+            &broker,
+            111 + case as u64 * 2,
+            "transient-vision",
+            &blob_ref,
+        )
+        .await;
+
+        assert!(first["messages"][0].get("images").is_none());
+        assert!(second["messages"][0]["images"].is_array());
+        assert_eq!(broker.probe_requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn oversized_show_response_is_refused_at_the_incremental_limit() {
+    let bytes = b"\x89PNG\r\n\x1a\noversized-probe".to_vec();
+    let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(blob_ref.clone(), bytes);
+
+    let broker = Arc::new(ScriptedRetryBroker::default());
+    broker.push_probe_stream(
+        200,
+        vec![
+            Ok(vec![b' '; MAX_OLLAMA_SHOW_RESPONSE_BYTES]),
+            Ok(vec![b' '; 1]),
+        ],
+    );
+    for _ in 0..2 {
+        broker.push_http(
+            200,
+            &[],
+            vec![Ok(
+                b"{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                    .to_vec(),
+            )],
+        );
+    }
+    let provider = OllamaChatProvider::new(
+        OllamaChatConfig::new(
+            None,
+            "oversized-show",
+            ProviderAccountAffinity::new("acct-oversized-show").unwrap(),
+        ),
+        Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap()
+    .with_image_resolver(Arc::new(resolver));
+
+    for turn_id in [130, 131] {
+        let wire =
+            run_capability_image_turn(&provider, &broker, turn_id, "oversized-show", &blob_ref)
+                .await;
+        assert!(wire["messages"][0].get("images").is_none());
+    }
+    assert_eq!(broker.probe_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn malformed_and_definitive_non_vision_show_answers_are_cached() {
+    let responses = [
+        capability_response(br#"{"capabilities":"vision"}"#.to_vec()),
+        capability_response(br#"{"capabilities":["completion"]}"#.to_vec()),
+        capability_status_response(404, br#"{"error":"model not found"}"#.to_vec()),
+    ];
+
+    for (case, response) in responses.into_iter().enumerate() {
+        let bytes = format!("\u{89}PNG-definitive-{case}").into_bytes();
+        let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
+        let mut resolver = InMemoryImagePayloadResolver::new();
+        resolver.insert(blob_ref.clone(), bytes);
+
+        let broker = Arc::new(ScriptedRetryBroker::default());
+        broker.push_probe(Ok(response));
+        broker.push_probe(Ok(capability_response(
+            br#"{"capabilities":["vision"]}"#.to_vec(),
+        )));
+        for _ in 0..2 {
+            broker.push_http(
+                200,
+                &[],
+                vec![Ok(
+                    b"{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                        .to_vec(),
+                )],
+            );
+        }
+        let provider = OllamaChatProvider::new(
+            OllamaChatConfig::new(
+                None,
+                "definitive-text",
+                ProviderAccountAffinity::new("acct-definitive-probe").unwrap(),
+            ),
+            Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+        )
+        .unwrap()
+        .with_image_resolver(Arc::new(resolver));
+
+        for turn_id in [140 + case as u64 * 2, 141 + case as u64 * 2] {
+            let wire = run_capability_image_turn(
+                &provider,
+                &broker,
+                turn_id,
+                "definitive-text",
+                &blob_ref,
+            )
+            .await;
+            assert!(wire["messages"][0].get("images").is_none());
+        }
+        assert_eq!(broker.probe_requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn normalized_model_ids_reuse_one_show_capability() {
+    let bytes = b"\x89PNG\r\n\x1a\nnormalized-cache".to_vec();
+    let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(blob_ref.clone(), bytes);
+
+    let broker = Arc::new(ScriptedRetryBroker::default());
+    broker.push_probe(Ok(capability_response(
+        br#"{"capabilities":["vision"]}"#.to_vec(),
+    )));
+    for _ in 0..2 {
+        broker.push_http(
+            200,
+            &[],
+            vec![Ok(
+                b"{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                    .to_vec(),
+            )],
+        );
+    }
+    let provider = OllamaChatProvider::new(
+        OllamaChatConfig::new(
+            None,
+            "configured-model",
+            ProviderAccountAffinity::new("acct-normalized-cache").unwrap(),
+        ),
+        Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap()
+    .with_image_resolver(Arc::new(resolver));
+
+    for (turn_id, model) in [(150, " Vision-Model "), (151, "vision-model")] {
+        let wire = run_capability_image_turn(&provider, &broker, turn_id, model, &blob_ref).await;
+        assert!(wire["messages"][0]["images"].is_array());
+    }
+    assert_eq!(broker.probe_requests().len(), 1);
+}
+
+fn spawn_capability_image_turn(
+    provider: Arc<OllamaChatProvider>,
+    turn_id: u64,
+    model: &str,
+    blob_ref: BlobRef,
+) -> tokio::task::JoinHandle<()> {
+    let model = model.to_owned();
+    tokio::spawn(async move {
+        let (tx, _rx) = mpsc::channel(8);
+        provider
+            .stream_turn_typed(capability_image_plan(turn_id, &model, &blob_ref), tx)
+            .await
+            .unwrap();
+    })
+}
+
+fn blocking_probe_provider() -> (Arc<OllamaChatProvider>, Arc<BlockingProbeBroker>, BlobRef) {
+    let bytes = b"\x89PNG\r\n\x1a\nsingle-flight".to_vec();
+    let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(blob_ref.clone(), bytes);
+    let broker = Arc::new(BlockingProbeBroker::new());
+    let provider = OllamaChatProvider::new(
+        OllamaChatConfig::new(
+            None,
+            "configured-model",
+            ProviderAccountAffinity::new("acct-probe-concurrency").unwrap(),
+        ),
+        Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap()
+    .with_image_resolver(Arc::new(resolver));
+    (Arc::new(provider), broker, blob_ref)
+}
+
+#[tokio::test]
+async fn different_model_probes_do_not_globally_serialize() {
+    let (provider, broker, blob_ref) = blocking_probe_provider();
+    let first =
+        spawn_capability_image_turn(Arc::clone(&provider), 160, "vision-a", blob_ref.clone());
+    broker.wait_for_probe_count(1).await;
+
+    let second =
+        spawn_capability_image_turn(Arc::clone(&provider), 161, "vision-b", blob_ref.clone());
+    tokio::time::timeout(Duration::from_secs(1), broker.wait_for_probe_count(2))
+        .await
+        .expect("a different model probe must start while the first is blocked");
+    broker.release_probes(2);
+
+    first.await.unwrap();
+    second.await.unwrap();
+    assert_eq!(broker.count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn the_same_normalized_model_probe_is_single_flight() {
+    let (provider, broker, blob_ref) = blocking_probe_provider();
+    let first = spawn_capability_image_turn(
+        Arc::clone(&provider),
+        162,
+        " Single-Flight ",
+        blob_ref.clone(),
+    );
+    broker.wait_for_probe_count(1).await;
+
+    let second = spawn_capability_image_turn(
+        Arc::clone(&provider),
+        163,
+        "single-flight",
+        blob_ref.clone(),
+    );
+    tokio::task::yield_now().await;
+    assert_eq!(broker.count.load(Ordering::SeqCst), 1);
+    broker.release_probes(1);
+
+    first.await.unwrap();
+    second.await.unwrap();
+    assert_eq!(broker.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn per_turn_override_is_probed_and_authenticated_show_request_is_scoped() {
+    let secret_handle = SecretHandleId::new("ollama-api-key").unwrap();
+    let bytes = b"\x89PNG\r\n\x1a\noverride".to_vec();
+    let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(blob_ref.clone(), bytes);
+    let broker = Arc::new(ScriptedRetryBroker::default());
+    broker.push_probe(Ok(capability_response(
+        br#"{"capabilities":["completion"]}"#.to_vec(),
+    )));
+    broker.push_http(
+        200,
+        &[],
+        vec![Ok(
+            b"{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                .to_vec(),
+        )],
+    );
+    let config = OllamaChatConfig::new(
+        None,
+        "known-vision",
+        ProviderAccountAffinity::new("acct-override-probe").unwrap(),
+    )
+    .with_supports_vision(true)
+    .with_secret_handle(secret_handle.clone())
+    .with_custom_header("Host", "attacker.invalid")
+    .with_custom_header("Content-Type", "text/plain")
+    .with_custom_header("Accept", "text/plain")
+    .with_custom_header("Content-Length", "1")
+    .with_custom_header("Authorization", "Bearer caller-secret")
+    .with_custom_header("Proxy-Authorization", "Basic caller-secret")
+    .with_custom_header("X-Api-Key", "caller-secret")
+    .with_custom_header("X-Trace", "trace-value");
+    let provider =
+        OllamaChatProvider::new(config, Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>)
+            .unwrap()
+            .with_image_resolver(Arc::new(resolver));
+    let plan = make_plan(
+        101,
+        "per-turn-text-only",
+        vec![user_message(
+            101,
+            vec![ContentBlock::ImageRef {
+                blob_ref: blob_ref.clone(),
+                media_type: "image/png".to_owned(),
+            }],
+        )],
+    );
+    let (tx, _rx) = mpsc::channel(8);
+    provider.stream_turn_typed(plan, tx).await.unwrap();
+
+    let probes = broker.probe_requests();
+    let probe = &probes[0];
+    assert_eq!(probe.secret_handle.as_ref(), Some(&secret_handle));
+    assert_eq!(probe.credential_header.as_deref(), Some("authorization"));
+    assert_eq!(probe.credential_prefix.as_deref(), Some("Bearer "));
+    assert_eq!(probe.redirect_policy, RedirectPolicy::DenyAll);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&probe.body).unwrap()["model"],
+        "per-turn-text-only"
+    );
+    assert_eq!(
+        probe.headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        probe.headers.get("accept").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        probe.headers.get("x-trace").map(String::as_str),
+        Some("trace-value")
+    );
+    for blocked in [
+        "host",
+        "content-length",
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+    ] {
+        assert!(!probe.headers.contains_key(blocked), "{blocked}");
+    }
+    let stream_requests = broker.stream_requests();
+    let chat = &stream_requests[0];
+    assert_eq!(
+        chat.headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        chat.headers.get("accept").map(String::as_str),
+        Some("application/x-ndjson, application/json")
+    );
+    assert_eq!(
+        chat.headers.get("x-trace").map(String::as_str),
+        Some("trace-value")
+    );
+    for blocked in [
+        "host",
+        "content-length",
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+    ] {
+        assert!(!chat.headers.contains_key(blocked), "{blocked}");
+    }
+    let wire: Value = serde_json::from_slice(&stream_requests[0].body).unwrap();
+    assert_eq!(
+        wire["messages"][0]["content"],
+        format!("[image_ref: image/png {blob_ref}]")
+    );
+    assert!(wire["messages"][0].get("images").is_none());
+}
+
+#[tokio::test]
+async fn show_capability_is_cached_per_model() {
+    let bytes = b"\x89PNG\r\n\x1a\ncache".to_vec();
+    let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(blob_ref.clone(), bytes);
+    let broker = Arc::new(ScriptedRetryBroker::default());
+    broker.push_probe(Ok(capability_response(
+        br#"{"capabilities":["completion","vision"]}"#.to_vec(),
+    )));
+    for _ in 0..2 {
+        broker.push_http(
+            200,
+            &[],
+            vec![Ok(
+                b"{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                    .to_vec(),
+            )],
+        );
+    }
+    let provider = OllamaChatProvider::new(
+        OllamaChatConfig::new(
+            None,
+            "private-cached",
+            ProviderAccountAffinity::new("acct-cache-probe").unwrap(),
+        ),
+        Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+    )
+    .unwrap()
+    .with_image_resolver(Arc::new(resolver));
+    for turn_id in [102, 103] {
+        let plan = make_plan(
+            turn_id,
+            "private-cached",
+            vec![user_message(
+                turn_id,
+                vec![ContentBlock::ImageRef {
+                    blob_ref: blob_ref.clone(),
+                    media_type: "image/png".to_owned(),
+                }],
+            )],
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        provider.stream_turn_typed(plan, tx).await.unwrap();
+    }
+    assert_eq!(broker.probe_requests().len(), 1);
+    assert_eq!(broker.stream_requests().len(), 2);
 }
