@@ -484,6 +484,8 @@ pub fn encode_ollama_chat_request_with_options(
 
     let mut root = Map::new();
     root.insert("model".to_owned(), Value::String(model.clone()));
+    // Let the runtime compact the history rather than silently dropping older messages.
+    root.insert("truncate".to_owned(), Value::Bool(false));
     root.insert("messages".to_owned(), Value::Array(messages));
 
     if !plan.tools.is_empty() {
