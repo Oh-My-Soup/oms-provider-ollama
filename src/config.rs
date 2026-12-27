@@ -288,10 +288,10 @@ pub struct OllamaChatConfig {
     /// bare numbers without units (such as `"-1"` or `"3600"`) are rejected by [`Self::validate`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_alive: Option<String>,
-    /// Optional capability override indicating whether the configured model accepts multimodal
-    /// `images` payloads. When `Some(false)`, `ImageRef` blocks degrade to placeholder text even
-    /// when an [`oms_provider_support::ImagePayloadResolver`] is attached so text-only models
-    /// (such as `qwen3:32b`) never fail with HTTP 400 on historical images.
+    /// Optional capability for the configured model. `Some(true)` enables native images and
+    /// `Some(false)` forces placeholders. When this is `None`, [`crate::OllamaChatProvider`]
+    /// probes the model through brokered `/api/show` before resolving any image bytes; malformed,
+    /// oversized, redirected, or failed probes fail closed to placeholders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_vision: Option<bool>,
     /// Optional extra HTTP headers (sanitized against `host` / credential smuggling).

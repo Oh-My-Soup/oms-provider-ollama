@@ -66,5 +66,5 @@ pub use parse::{
     ThinkSplitChunk, ThinkTagStreamSplitter, parse_ollama_ndjson_bytes, parse_ollama_ndjson_chunks,
     strip_leading_think_tags,
 };
-pub use provider::OllamaChatProvider;
+pub use provider::{MAX_OLLAMA_SHOW_RESPONSE_BYTES, OllamaChatProvider};
 pub use schema::sanitize_schema_for_ollama;

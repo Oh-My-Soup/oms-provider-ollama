@@ -50,6 +50,7 @@ pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
     pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
     pub request_options: Option<&'a ModelRequestOptions>,
+    pub supports_vision: Option<bool>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -58,6 +59,7 @@ impl<'a> EncodeOptions<'a> {
             contribution_resolver: None,
             image_resolver: None,
             request_options: None,
+            supports_vision: None,
         }
     }
 
@@ -71,6 +73,11 @@ impl<'a> EncodeOptions<'a> {
 
     pub const fn with_image_resolver(mut self, resolver: &'a dyn ImagePayloadResolver) -> Self {
         self.image_resolver = Some(resolver);
+        self
+    }
+
+    pub const fn with_supports_vision(mut self, supports_vision: bool) -> Self {
+        self.supports_vision = Some(supports_vision);
         self
     }
 
@@ -99,6 +106,10 @@ pub fn effective_model<'a>(config: &'a OllamaChatConfig, plan: &'a ProviderReque
     } else {
         trimmed
     }
+}
+
+pub(crate) fn plan_has_image_refs(plan: &ProviderRequestPlan) -> bool {
+    images::has_image_slots(&plan.messages)
 }
 
 /// Compute a deterministic projection digest covering canonical messages and tools.
@@ -280,7 +291,7 @@ pub fn encode_ollama_chat_request_with_options(
     let compatibility_key = config.compatibility_key_for_model(&model);
     let image_resolver = opts
         .image_resolver
-        .filter(|_| config.supports_vision != Some(false));
+        .filter(|_| opts.supports_vision.or(config.supports_vision) != Some(false));
     let mut images = RequestImages::resolve(&plan.messages, image_resolver)?;
 
     let mut messages: Vec<Value> = Vec::new();

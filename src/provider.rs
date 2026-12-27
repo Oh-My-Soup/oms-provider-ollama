@@ -7,7 +7,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use async_trait::async_trait;
 use oms_contracts::{
     CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions, ProjectionConstraints,
-    ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult, TurnId,
+    ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult,
+    RedirectPolicy, TurnId,
 };
 use oms_provider_support::{
     ImagePayloadResolver, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError,
@@ -17,7 +18,9 @@ use oms_provider_support::{
     scrub_error_message, scrub_raw_body_excerpt,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
-use tokio::sync::mpsc;
+use serde::Deserialize;
+use tokio::sync::{Mutex, OnceCell, mpsc};
+use url::Url;
 
 use crate::{
     config::{
@@ -25,12 +28,26 @@ use crate::{
         PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock, ThinkingCallback,
     },
     encode::{
-        ContributionResolver, EncodeOptions, EncodedOllamaRequest,
-        encode_ollama_chat_request_with_options,
+        ContributionResolver, EncodeOptions, EncodedOllamaRequest, effective_model,
+        encode_ollama_chat_request_with_options, plan_has_image_refs,
     },
     error::{OllamaError, is_ollama_context_overflow},
     parse::{OllamaNdjsonParser, ParseContext},
 };
+
+/// Maximum accepted `/api/show` response size.
+///
+/// Ollama repeats fields such as the model license and template in its show response, so this is
+/// intentionally larger than a typical metadata response while remaining far below the broker's
+/// general response cap.
+pub const MAX_OLLAMA_SHOW_RESPONSE_BYTES: usize = 1024 * 1024;
+const OLLAMA_SHOW_TIMEOUT_MS: u64 = 10_000;
+const MAX_OLLAMA_CAPABILITY_CACHE_MODELS: usize = 128;
+
+#[derive(Deserialize)]
+struct OllamaShowResponse {
+    capabilities: Vec<String>,
+}
 
 /// Native Ollama `/api/chat` NDJSON provider (OMS v2 Slot 1).
 ///
@@ -49,6 +66,7 @@ pub struct OllamaChatProvider {
     thinking_callback: Option<ThinkingCallback>,
     replay_store: Option<Arc<dyn ReplayPayloadStore>>,
     logical_call_ids: LogicalCallIdAllocator,
+    vision_capabilities: Mutex<BTreeMap<String, Arc<OnceCell<bool>>>>,
 }
 
 impl OllamaChatProvider {
@@ -68,6 +86,7 @@ impl OllamaChatProvider {
             thinking_callback: None,
             replay_store: None,
             logical_call_ids: LogicalCallIdAllocator::default(),
+            vision_capabilities: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -89,10 +108,10 @@ impl OllamaChatProvider {
     /// Attach an [`ImagePayloadResolver`] used to resolve canonical `ContentBlock::ImageRef`
     /// blocks into Ollama's native `message.images` raw-base64 array.
     ///
-    /// Text-only Ollama models (such as `qwen3:32b`) return HTTP 400 when `images` is sent;
-    /// callers should either attach a resolver only for vision-capable models or set
-    /// [`OllamaChatConfig::with_supports_vision`]`(false)` so `ImageRef` blocks stay as
-    /// `[image_ref: ...]` placeholder text.
+    /// The configured model uses [`OllamaChatConfig::supports_vision`] when known. Unknown and
+    /// per-turn override models are probed through brokered `/api/show`; only an affirmative
+    /// capability result lets the resolver read image bytes. All probe failures use placeholder
+    /// text.
     pub fn with_image_resolver(mut self, resolver: Arc<dyn ImagePayloadResolver>) -> Self {
         self.image_resolver = Some(resolver);
         self
@@ -141,15 +160,35 @@ impl OllamaChatProvider {
         encoded: &EncodedOllamaRequest,
         epochs: EpochSnapshot,
     ) -> HttpBrokerRequest {
+        self.build_json_post_request(
+            self.config.endpoint_url.clone(),
+            encoded.body_bytes.clone(),
+            "application/x-ndjson, application/json",
+            self.config.redirect_policy.clone(),
+            self.config.timeout_ms,
+            epochs,
+        )
+    }
+
+    fn build_json_post_request(
+        &self,
+        url: String,
+        body: Vec<u8>,
+        accept: &str,
+        redirect_policy: RedirectPolicy,
+        timeout_ms: u64,
+        epochs: EpochSnapshot,
+    ) -> HttpBrokerRequest {
+        let has_secret = self.config.secret_handle.is_some();
         let mut headers = BTreeMap::new();
         for (name, val) in &self.config.custom_headers {
             let lower = name.trim().to_ascii_lowercase();
             if lower.is_empty()
-                || lower == "host"
-                || lower == "content-type"
-                || lower == "accept"
-                || lower == "content-length"
-                || (self.config.secret_handle.is_some()
+                || matches!(
+                    lower.as_str(),
+                    "host" | "content-type" | "accept" | "content-length"
+                )
+                || (has_secret
                     && matches!(
                         lower.as_str(),
                         "authorization" | "proxy-authorization" | "x-api-key"
@@ -160,40 +199,127 @@ impl OllamaChatProvider {
             headers.insert(lower, val.clone());
         }
         headers.insert("content-type".to_owned(), "application/json".to_owned());
-        headers.insert(
-            "accept".to_owned(),
-            "application/x-ndjson, application/json".to_owned(),
-        );
+        headers.insert("accept".to_owned(), accept.to_owned());
 
-        let (secret_handle, credential_header, credential_prefix) = match &self.config.secret_handle
-        {
-            Some(handle) => (
-                Some(handle.clone()),
-                Some("authorization".to_owned()),
-                Some("Bearer ".to_owned()),
-            ),
-            None => (None, None, None),
-        };
-        let credential_scope = secret_handle.is_some().then(|| CredentialScope {
-            provider_instance: PROVIDER_MODULE_ID.to_owned(),
-            account: self.config.account_affinity.clone(),
-        });
+        let (secret_handle, credential_header, credential_prefix, credential_scope) =
+            match &self.config.secret_handle {
+                Some(handle) => (
+                    Some(handle.clone()),
+                    Some("authorization".to_owned()),
+                    Some("Bearer ".to_owned()),
+                    Some(CredentialScope {
+                        provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                        account: self.config.account_affinity.clone(),
+                    }),
+                ),
+                None => (None, None, None, None),
+            };
 
         HttpBrokerRequest {
             method: "POST".to_owned(),
-            url: self.config.endpoint_url.clone(),
+            url,
             headers,
-            body: encoded.body_bytes.clone(),
+            body,
             secret_handle,
             credential_header,
             credential_prefix,
             credential_scope,
-            redirect_policy: self.config.redirect_policy.clone(),
-            timeout_ms: self.config.timeout_ms,
+            redirect_policy,
+            timeout_ms,
             lease_epoch: epochs.lease_epoch,
             policy_epoch: epochs.policy_epoch,
             capability_epoch: epochs.capability_epoch,
         }
+    }
+
+    fn build_show_http_request(
+        &self,
+        model: &str,
+        epochs: EpochSnapshot,
+    ) -> Option<HttpBrokerRequest> {
+        let mut endpoint = Url::parse(&self.config.endpoint_url).ok()?;
+        let prefix = endpoint.path().strip_suffix("/api/chat")?.to_owned();
+        endpoint.set_path(&format!("{prefix}/api/show"));
+
+        let body =
+            serde_json::to_vec(&serde_json::json!({ "model": model, "verbose": false })).ok()?;
+        Some(self.build_json_post_request(
+            endpoint.to_string(),
+            body,
+            "application/json",
+            RedirectPolicy::DenyAll,
+            self.config.timeout_ms.min(OLLAMA_SHOW_TIMEOUT_MS),
+            epochs,
+        ))
+    }
+
+    async fn probe_vision_capability(&self, model: &str) -> Result<bool, ()> {
+        let Some(request) =
+            self.build_show_http_request(model, self.epoch_provider.current_epochs())
+        else {
+            return Ok(false);
+        };
+        let response = self
+            .http_broker
+            .execute_http_stream(request)
+            .await
+            .map_err(|_| ())?;
+        let status = response.status;
+        if response.redirect_count != 0 {
+            return Ok(false);
+        }
+        if status == 408 || status == 429 || (500..600).contains(&status) {
+            return Err(());
+        }
+        if !(200..300).contains(&status) {
+            return Ok(false);
+        }
+
+        let mut response = ResponseBody::new(response);
+        let mut body = Vec::new();
+        while let Some(chunk) = response.next_chunk().await.map_err(|_| ())? {
+            if chunk.len() > MAX_OLLAMA_SHOW_RESPONSE_BYTES.saturating_sub(body.len()) {
+                return Ok(false);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(
+            serde_json::from_slice::<OllamaShowResponse>(&body).is_ok_and(|show| {
+                show.capabilities
+                    .iter()
+                    .any(|capability| capability.eq_ignore_ascii_case("vision"))
+            }),
+        )
+    }
+
+    async fn supports_vision_for_model(&self, model: &str) -> bool {
+        let model = model.trim();
+        if model.eq_ignore_ascii_case(self.config.model.trim()) {
+            if let Some(supports_vision) = self.config.supports_vision {
+                return supports_vision;
+            }
+        }
+
+        let cache_key = model.to_ascii_lowercase();
+        let capability = {
+            let mut cached = self.vision_capabilities.lock().await;
+            if let Some(capability) = cached.get(&cache_key) {
+                Arc::clone(capability)
+            } else {
+                if cached.len() >= MAX_OLLAMA_CAPABILITY_CACHE_MODELS {
+                    if let Some(evicted_key) = cached.keys().next().cloned() {
+                        cached.remove(&evicted_key);
+                    }
+                }
+                let capability = Arc::new(OnceCell::new());
+                cached.insert(cache_key, Arc::clone(&capability));
+                capability
+            }
+        };
+        capability
+            .get_or_try_init(|| self.probe_vision_capability(model))
+            .await
+            .is_ok_and(|supports_vision| *supports_vision)
     }
 
     /// Compute provider-specific [`ProjectionConstraints`] preserving atomic
@@ -244,12 +370,21 @@ impl OllamaChatProvider {
     ) -> Result<ProviderTurnResult, OllamaError> {
         options.validate()?;
 
+        let model = effective_model(&self.config, &plan).to_owned();
+        let turn_supports_vision = if self.image_resolver.is_some() && plan_has_image_refs(&plan) {
+            Some(self.supports_vision_for_model(&model).await)
+        } else {
+            None
+        };
         let mut encode_opts = EncodeOptions::new().with_request_options(&options);
-        if let Some(ref resolver) = self.contribution_resolver {
+        if let Some(resolver) = &self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
-        if let Some(ref resolver) = self.image_resolver {
+        if let Some(resolver) = &self.image_resolver {
             encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+        }
+        if let Some(supports_vision) = turn_supports_vision {
+            encode_opts = encode_opts.with_supports_vision(supports_vision);
         }
 
         let encoded = encode_ollama_chat_request_with_options(&self.config, &plan, &encode_opts)?;
