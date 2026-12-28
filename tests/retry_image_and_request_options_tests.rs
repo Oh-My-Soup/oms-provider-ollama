@@ -2151,6 +2151,7 @@ async fn stream_turn_with_options_encodes_sampling_params_and_omits_cache_retent
 
     let body_full: Value = serde_json::from_slice(&reqs[0].body).unwrap();
     assert_eq!(body_full["options"]["num_ctx"], 32_768);
+    assert_eq!(body_full["truncate"], false);
     assert_eq!(body_full["options"]["temperature"], 0.15);
     assert_eq!(body_full["options"]["top_p"], 0.85);
     assert_eq!(body_full["options"]["top_k"], 40);
